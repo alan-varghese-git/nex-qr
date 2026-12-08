@@ -6,12 +6,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="NexQR - QR Code Generator, Scanner, Dynamic QR Analytics, and Local Network Sharing" />
     <title>NexQR</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <script>
       (function() {
         try {
           var savedTheme = localStorage.getItem('theme');
-          var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-          var isDark = savedTheme === 'dark' || (!savedTheme && prefersDark);
+          var isDark = savedTheme ? savedTheme === 'dark' : true;
           if (isDark) {
             document.documentElement.classList.add('dark');
           } else {

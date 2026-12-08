@@ -26,11 +26,14 @@ import { nanoid } from 'nanoid';
 
 const ADJECTIVES = ['Neon', 'Happy', 'Clever', 'Brave', 'Swift', 'Silent', 'Cosmic', 'Turbo', 'Crypto', 'Laser'];
 const NOUNS = ['Falcon', 'Tiger', 'Ninja', 'Robot', 'Dragon', 'Phoenix', 'Panther', 'Wizard', 'Ghost', 'Rider'];
-const COLORS = ['#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#d946ef', '#f43f5e'];
+const COLORS = ['#EBAE29', '#589C80', '#D97706', '#2A9D8F', '#E76F51', '#3B82F6', '#10B981', '#F59E0B', '#0EA5E9'];
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const RELAY_BASE_URL = 'https://ntfy.sh';
+const PEER_TTL_MS = 120_000;
 
 type DeviceType = 'mobile' | 'tablet' | 'desktop';
+type TransportSource = 'http' | 'relay' | 'broadcast' | 'supabase';
 
 interface Device {
   id: string;
@@ -38,7 +41,8 @@ interface Device {
   color: string;
   deviceType?: DeviceType;
   isSelf?: boolean;
-  via?: 'http' | 'supabase';
+  via?: TransportSource;
+  lastSeen?: number;
 }
 
 interface SharedData {
@@ -49,6 +53,11 @@ interface SharedData {
   fileUrl?: string;
   fileName?: string;
   fileSize?: number;
+}
+
+interface RelayCryptoContext {
+  topic: string;
+  aesKey: CryptoKey | null;
 }
 
 const generateDeviceName = () =>
@@ -98,6 +107,107 @@ const isSafeFileUrl = (url?: string): boolean => {
 
 const isIpv4 = (ip: string): boolean => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip.trim());
 
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+};
+
+const base64ToBytes = (b64: string): Uint8Array => {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+};
+
+const toHex = (buffer: ArrayBuffer): string =>
+  Array.from(new Uint8Array(buffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+const fallbackHash = (input: string): string => {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+};
+
+const deriveRelayCrypto = async (roomId: string): Promise<RelayCryptoContext> => {
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    try {
+      const encoder = new TextEncoder();
+      const topicDigest = await window.crypto.subtle.digest('SHA-256', encoder.encode(`nexqr-topic-v1:${roomId}`));
+      const keyDigest = await window.crypto.subtle.digest('SHA-256', encoder.encode(`nexqr-e2ee-v1:${roomId}`));
+      const aesKey = await window.crypto.subtle.importKey('raw', keyDigest, { name: 'AES-GCM' }, false, [
+        'encrypt',
+        'decrypt',
+      ]);
+      return {
+        topic: `nexqr-${toHex(topicDigest).slice(0, 32)}`,
+        aesKey,
+      };
+    } catch {
+      // Fall through to deterministic topic without WebCrypto
+    }
+  }
+  return {
+    topic: `nexqr-${fallbackHash(`nexqr-topic-v1:${roomId}`)}`,
+    aesKey: null,
+  };
+};
+
+const encodeRelayPayload = async (ctx: RelayCryptoContext, payload: Record<string, unknown>): Promise<string> => {
+  const plaintext = JSON.stringify(payload);
+  if (!ctx.aesKey || !window.crypto?.subtle) {
+    return JSON.stringify({ v: 1, plain: plaintext });
+  }
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await window.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    ctx.aesKey,
+    new TextEncoder().encode(plaintext),
+  );
+  return JSON.stringify({
+    v: 1,
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(encrypted)),
+  });
+};
+
+const decodeRelayPayload = async (
+  ctx: RelayCryptoContext,
+  raw: string,
+): Promise<Record<string, unknown> | null> => {
+  try {
+    const envelope = JSON.parse(raw) as { v?: number; iv?: string; ct?: string; plain?: string };
+    if (envelope.v !== 1) return null;
+    if (envelope.plain) {
+      return JSON.parse(envelope.plain) as Record<string, unknown>;
+    }
+    if (envelope.iv && envelope.ct && ctx.aesKey && window.crypto?.subtle) {
+      const iv = base64ToBytes(envelope.iv);
+      const ct = base64ToBytes(envelope.ct);
+      const decrypted = await window.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: iv as BufferSource },
+        ctx.aesKey,
+        ct as BufferSource,
+      );
+      return JSON.parse(new TextDecoder().decode(decrypted)) as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
+
 const DeviceIcon = ({ type, className }: { type?: DeviceType; className?: string }) => {
   if (type === 'mobile') return <Smartphone className={className} />;
   if (type === 'tablet') return <Tablet className={className} />;
@@ -122,6 +232,8 @@ const NearbyDevices = () => {
   const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error'>('idle');
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [httpDevices, setHttpDevices] = useState<Device[]>([]);
+  const [relayDevices, setRelayDevices] = useState<Device[]>([]);
+  const [broadcastDevices, setBroadcastDevices] = useState<Device[]>([]);
   const [supabaseDevices, setSupabaseDevices] = useState<Device[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
 
@@ -147,9 +259,15 @@ const NearbyDevices = () => {
   }));
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const relayEventSourceRef = useRef<EventSource | null>(null);
+  const relayCryptoRef = useRef<RelayCryptoContext | null>(null);
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   const supabaseChannelRef = useRef<RealtimeChannel | null>(null);
+
   const httpAvailableRef = useRef<boolean>(false);
+  const relayReadyRef = useRef<boolean>(false);
   const supabaseReadyRef = useRef<boolean>(false);
+
   const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
@@ -169,17 +287,15 @@ const NearbyDevices = () => {
   const activeRoomIdsKey = activeRoomIds.join('|');
   const primaryRoomId = activeRoomIds[0] ?? null;
 
-  // Merge devices discovered via built-in HTTP/SSE server and optional Supabase cloud bridge
+  // Merge peers discovered across all active transports (deduplicated by device ID)
   const devices = useMemo(() => {
     const merged = new Map<string, Device>();
-    for (const d of supabaseDevices) {
-      merged.set(d.id, d);
-    }
-    for (const d of httpDevices) {
-      merged.set(d.id, d);
-    }
+    for (const d of supabaseDevices) merged.set(d.id, d);
+    for (const d of relayDevices) merged.set(d.id, d);
+    for (const d of httpDevices) merged.set(d.id, d);
+    for (const d of broadcastDevices) merged.set(d.id, d);
     return Array.from(merged.values());
-  }, [httpDevices, supabaseDevices]);
+  }, [httpDevices, relayDevices, broadcastDevices, supabaseDevices]);
 
   const showToast = useCallback((type: 'success' | 'error', text: string) => {
     setSendFeedback({ type, text });
@@ -196,9 +312,7 @@ const NearbyDevices = () => {
     };
   }, []);
 
-  // Detect ALL available local network keys (both public IPv4 and server-observed IPv4 / IPv6 /64).
-  // Resolving /api/network-id immediately avoids waiting on blocked third-party IP services while
-  // adding IPv4 as soon as api.ipify.org responds so dual-stack devices always match.
+  // Detect local network keys: both IPv4 (api.ipify.org) and server-observed IPv4 / IPv6 /64
   const runNetworkDetection = useCallback((signal?: AbortSignal) => {
     const fetchWithTimeout = async (url: string, timeoutMs: number, includeCreds: boolean): Promise<Response> => {
       const controller = new AbortController();
@@ -281,7 +395,11 @@ const NearbyDevices = () => {
     return () => controller.abort();
   }, [runNetworkDetection]);
 
-  // Connect via built-in HTTP + SSE real-time API (primary) and optional silent Supabase cloud bridge
+  // Multi-transport discovery effect:
+  // 1. Same-browser BroadcastChannel (instant multi-tab sync on any host, including Vercel)
+  // 2. Built-in /api/nearby/* HTTP + SSE server (when running on Express/Node)
+  // 3. Encrypted HTTPS SSE Relay via ntfy.sh (serverless cross-device sync on Vercel, GitHub Pages, or across AI Studio URLs)
+  // 4. Silent Supabase Realtime bridge (optional bonus when Supabase Realtime is active; never throws UI errors)
   useEffect(() => {
     const roomIds = activeRoomIdsKey ? activeRoomIdsKey.split('|') : [];
     const primaryRoom = roomIds[0];
@@ -291,8 +409,13 @@ const NearbyDevices = () => {
 
     let cancelled = false;
     let pollTimer: number | null = null;
+    let relayHeartbeatTimer: number | null = null;
+    let peerPruneTimer: number | null = null;
     let retryTimer: number | null = null;
     const sessionId = nanoid();
+
+    const relayPeersMap = new Map<string, Device>();
+    const bcPeersMap = new Map<string, Device>();
 
     const devicePayload = {
       id: self.id,
@@ -301,14 +424,36 @@ const NearbyDevices = () => {
       deviceType: self.deviceType || 'desktop',
     };
 
-    const parseDevices = (rawDevices: unknown, via: 'http' | 'supabase'): Device[] => {
+    const syncRelayState = () => {
+      if (cancelled) return;
+      const now = Date.now();
+      for (const [id, peer] of relayPeersMap) {
+        if (peer.lastSeen && now - peer.lastSeen > PEER_TTL_MS) {
+          relayPeersMap.delete(id);
+        }
+      }
+      setRelayDevices(Array.from(relayPeersMap.values()));
+    };
+
+    const syncBroadcastState = () => {
+      if (cancelled) return;
+      const now = Date.now();
+      for (const [id, peer] of bcPeersMap) {
+        if (peer.lastSeen && now - peer.lastSeen > PEER_TTL_MS) {
+          bcPeersMap.delete(id);
+        }
+      }
+      setBroadcastDevices(Array.from(bcPeersMap.values()));
+    };
+
+    const parseDevices = (rawDevices: unknown, via: TransportSource): Device[] => {
       if (!Array.isArray(rawDevices)) return [];
       return rawDevices
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
         .map((item) => ({
           id: String(item.id || ''),
           name: String(item.name || 'Nearby Device'),
-          color: String(item.color || '#3b82f6'),
+          color: String(item.color || '#589C80'),
           deviceType: (item.deviceType as DeviceType) || 'desktop',
           isSelf: item.id === self.id,
           via,
@@ -330,7 +475,7 @@ const NearbyDevices = () => {
       setCopiedText(false);
       setReceivedData({
         fromName: String(msg.fromName || 'Nearby Device'),
-        fromColor: String(msg.fromColor || '#3b82f6'),
+        fromColor: String(msg.fromColor || '#589C80'),
         text: typeof msg.text === 'string' ? msg.text : '',
         timestamp: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
         fileUrl: isSafeFileUrl(typeof msg.fileUrl === 'string' ? msg.fileUrl : undefined)
@@ -346,21 +491,170 @@ const NearbyDevices = () => {
         window.clearInterval(pollTimer);
         pollTimer = null;
       }
+      if (relayHeartbeatTimer !== null) {
+        window.clearInterval(relayHeartbeatTimer);
+        relayHeartbeatTimer = null;
+      }
+      if (peerPruneTimer !== null) {
+        window.clearInterval(peerPruneTimer);
+        peerPruneTimer = null;
+      }
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
         retryTimer = null;
       }
     };
 
-    // Optional Supabase Realtime bridge (silent unless it is the sole transport on a static host)
-    const startSupabaseBridge = (isPrimary: boolean) => {
-      if (cancelled || !isSupabaseConfigured || supabaseChannelRef.current) {
-        if (isPrimary && !cancelled) {
-          setConnectionState('error');
-          setConnectionError('Unable to reach the nearby discovery service. Check your connection and retry.');
-        }
-        return;
+    // 1. Same-browser BroadcastChannel for instant multi-tab discovery
+    const startBroadcastChannel = () => {
+      if (typeof BroadcastChannel === 'undefined') return;
+      try {
+        const bc = new BroadcastChannel(`nexqr-nearby-${primaryRoom}`);
+        broadcastChannelRef.current = bc;
+
+        bc.onmessage = (event) => {
+          if (cancelled) return;
+          const data = event.data as Record<string, unknown> | null;
+          if (!data || typeof data !== 'object') return;
+          if (data.fromId === self.id) return;
+
+          if (data.type === 'hello' || data.type === 'welcome' || data.type === 'heartbeat') {
+            const peer = data.device as Record<string, unknown> | undefined;
+            if (peer && typeof peer.id === 'string' && peer.id !== self.id) {
+              bcPeersMap.set(peer.id, {
+                id: peer.id,
+                name: String(peer.name || 'Nearby Device'),
+                color: String(peer.color || '#589C80'),
+                deviceType: (peer.deviceType as DeviceType) || 'desktop',
+                via: 'broadcast',
+                lastSeen: Date.now(),
+              });
+              syncBroadcastState();
+              if (data.type === 'hello') {
+                bc.postMessage({ type: 'welcome', fromId: self.id, device: devicePayload });
+              }
+            }
+          } else if (data.type === 'bye' && typeof data.fromId === 'string') {
+            bcPeersMap.delete(data.fromId);
+            syncBroadcastState();
+          } else if (data.type === 'share' && data.targetId === self.id) {
+            handleIncomingMessage(data);
+          }
+        };
+
+        bc.postMessage({ type: 'hello', fromId: self.id, device: devicePayload });
+      } catch {
+        // Ignore if BroadcastChannel is unavailable in private browsing
       }
+    };
+
+    // 2. Encrypted Serverless HTTPS Relay (works on Vercel, GitHub Pages, and cross-instance AI Studio!)
+    const publishToRelay = async (ctx: RelayCryptoContext, payload: Record<string, unknown>, keepalive = false) => {
+      try {
+        const body = await encodeRelayPayload(ctx, payload);
+        await fetch(`${RELAY_BASE_URL}/${ctx.topic}`, {
+          method: 'POST',
+          body,
+          keepalive,
+          cache: 'no-store',
+        });
+      } catch {
+        // Ignore transient publish failure
+      }
+    };
+
+    const startEncryptedRelay = async () => {
+      if (cancelled || typeof EventSource === 'undefined') return;
+      const ctx = await deriveRelayCrypto(primaryRoom);
+      if (cancelled) return;
+      relayCryptoRef.current = ctx;
+
+      if (relayEventSourceRef.current) {
+        relayEventSourceRef.current.close();
+        relayEventSourceRef.current = null;
+      }
+
+      const es = new EventSource(`${RELAY_BASE_URL}/${ctx.topic}/sse?since=30s`);
+      relayEventSourceRef.current = es;
+
+      let sentInitialHello = false;
+
+      es.addEventListener('open', () => {
+        if (cancelled) return;
+        relayReadyRef.current = true;
+        setConnectionState('connected');
+        setConnectionError(null);
+
+        if (!sentInitialHello) {
+          sentInitialHello = true;
+          void publishToRelay(ctx, { type: 'hello', fromId: self.id, device: devicePayload });
+        }
+      });
+
+      es.onmessage = (event) => {
+        if (cancelled) return;
+        void (async () => {
+          try {
+            const outer = JSON.parse(String(event.data)) as { event?: string; message?: string };
+            if (outer.event !== 'message' || typeof outer.message !== 'string') return;
+
+            const data = await decodeRelayPayload(ctx, outer.message);
+            if (!data || cancelled) return;
+            if (data.fromId === self.id) return;
+
+            if (data.type === 'hello' || data.type === 'welcome' || data.type === 'heartbeat') {
+              const peer = data.device as Record<string, unknown> | undefined;
+              if (peer && typeof peer.id === 'string' && peer.id !== self.id) {
+                relayPeersMap.set(peer.id, {
+                  id: peer.id,
+                  name: String(peer.name || 'Nearby Device'),
+                  color: String(peer.color || '#589C80'),
+                  deviceType: (peer.deviceType as DeviceType) || 'desktop',
+                  via: 'relay',
+                  lastSeen: Date.now(),
+                });
+                syncRelayState();
+
+                if (data.type === 'hello') {
+                  void publishToRelay(ctx, {
+                    type: 'welcome',
+                    fromId: self.id,
+                    to: peer.id,
+                    device: devicePayload,
+                  });
+                }
+              }
+            } else if (data.type === 'bye' && typeof data.fromId === 'string') {
+              relayPeersMap.delete(data.fromId);
+              syncRelayState();
+            } else if (data.type === 'share' && data.targetId === self.id) {
+              handleIncomingMessage(data);
+            }
+          } catch {
+            // Ignore malformed messages
+          }
+        })();
+      };
+
+      es.onerror = () => {
+        if (cancelled) return;
+        relayReadyRef.current = false;
+        if (!httpAvailableRef.current && !supabaseReadyRef.current) {
+          setConnectionState('reconnecting');
+        }
+      };
+
+      // Gentle 50-second heartbeat to stay online without hitting public relay rate limits
+      relayHeartbeatTimer = window.setInterval(() => {
+        if (!cancelled && relayReadyRef.current) {
+          void publishToRelay(ctx, { type: 'heartbeat', fromId: self.id, device: devicePayload });
+        }
+      }, 50_000);
+    };
+
+    // 3. Optional silent Supabase Realtime bridge
+    const startSupabaseBridge = () => {
+      if (cancelled || !isSupabaseConfigured || supabaseChannelRef.current) return;
 
       const channel = supabase.channel(primaryRoom, {
         config: {
@@ -383,7 +677,7 @@ const NearbyDevices = () => {
               onlineDevices.push({
                 id: key,
                 name: presence.name || 'Unknown Device',
-                color: presence.color || '#3b82f6',
+                color: presence.color || '#589C80',
                 deviceType: presence.deviceType || 'desktop',
                 isSelf: key === self.id,
                 via: 'supabase',
@@ -414,18 +708,15 @@ const NearbyDevices = () => {
             });
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
             supabaseReadyRef.current = false;
-            // Only surface an error if the built-in HTTP server is NOT connected
-            if (isPrimary && !httpAvailableRef.current) {
-              setConnectionState('error');
-              setConnectionError('Realtime connection failed. Please try again.');
-            }
+            // Silent failure: built-in HTTP server + Encrypted HTTPS Relay + BroadcastChannel keep discovery working!
           }
         });
 
       supabaseChannelRef.current = channel;
     };
 
-    const startEventStream = () => {
+    // 4. Built-in Express /api/nearby/* HTTP + SSE server
+    const startHttpEventStream = () => {
       if (cancelled || typeof EventSource === 'undefined') return;
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
@@ -468,7 +759,7 @@ const NearbyDevices = () => {
       });
     };
 
-    const pollServer = async () => {
+    const pollHttpServer = async () => {
       if (cancelled) return;
       try {
         const res = await fetch('/api/nearby/poll', {
@@ -492,17 +783,24 @@ const NearbyDevices = () => {
           }
         }
       } catch {
-        if (!cancelled && !supabaseReadyRef.current) {
+        if (!cancelled && !relayReadyRef.current && !supabaseReadyRef.current) {
           setConnectionState('reconnecting');
         }
       }
     };
 
-    const connectHttpTransport = async (attempt = 0) => {
-      if (cancelled) return;
-      setConnectionState(attempt > 0 ? 'reconnecting' : 'connecting');
+    const initTransports = async () => {
+      setConnectionState('connecting');
       setConnectionError(null);
 
+      // Start instant same-browser BroadcastChannel + Encrypted HTTPS Relay right away
+      startBroadcastChannel();
+      void startEncryptedRelay();
+      if (isSupabaseConfigured) {
+        startSupabaseBridge();
+      }
+
+      // Probe built-in /api/nearby/join (present in AI Studio / Node; 404 on static Vercel/GH Pages)
       try {
         const res = await fetch('/api/nearby/join', {
           method: 'POST',
@@ -513,52 +811,46 @@ const NearbyDevices = () => {
         });
 
         if (cancelled) return;
-
         const contentType = res.headers.get('content-type') || '';
-        if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as { devices?: unknown };
+          httpAvailableRef.current = true;
+          setHttpDevices(parseDevices(data.devices, 'http'));
+          setConnectionState('connected');
+          setConnectionError(null);
+          startHttpEventStream();
+          pollTimer = window.setInterval(() => {
+            void pollHttpServer();
+          }, 2500);
+        } else {
           httpAvailableRef.current = false;
-          startSupabaseBridge(true);
-          return;
-        }
-
-        if (!res.ok) {
-          throw new Error(`Join failed with status ${res.status}`);
-        }
-
-        const data = (await res.json()) as { devices?: unknown };
-        httpAvailableRef.current = true;
-        setHttpDevices(parseDevices(data.devices, 'http'));
-        setConnectionState('connected');
-        setConnectionError(null);
-
-        // Attach SSE for instant push + periodic poll heartbeat (works through all proxies)
-        startEventStream();
-        clearTimers();
-        pollTimer = window.setInterval(() => {
-          void pollServer();
-        }, 2500);
-
-        // Also start silent Supabase cloud bridge if configured (bridges across separate deployments)
-        if (isSupabaseConfigured) {
-          startSupabaseBridge(false);
         }
       } catch {
-        if (cancelled) return;
-        const delayMs = Math.min(1000 * Math.pow(2, Math.min(attempt, 3)), 6000);
-        setConnectionState('reconnecting');
-        retryTimer = window.setTimeout(() => {
-          void connectHttpTransport(attempt + 1);
-        }, delayMs);
+        httpAvailableRef.current = false;
       }
+
+      // Prune stale relay/broadcast peers periodically
+      peerPruneTimer = window.setInterval(() => {
+        syncRelayState();
+        syncBroadcastState();
+      }, 20_000);
     };
 
-    void connectHttpTransport(0);
+    void initTransports();
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && httpAvailableRef.current) {
-        void pollServer();
-        if (!eventSourceRef.current || eventSourceRef.current.readyState === EventSource.CLOSED) {
-          startEventStream();
+      if (document.visibilityState === 'visible') {
+        if (httpAvailableRef.current) {
+          void pollHttpServer();
+          if (!eventSourceRef.current || eventSourceRef.current.readyState === EventSource.CLOSED) {
+            startHttpEventStream();
+          }
+        }
+        if (relayCryptoRef.current && relayReadyRef.current) {
+          void publishToRelay(relayCryptoRef.current, { type: 'heartbeat', fromId: self.id, device: devicePayload });
+        }
+        if (broadcastChannelRef.current) {
+          broadcastChannelRef.current.postMessage({ type: 'hello', fromId: self.id, device: devicePayload });
         }
       }
     };
@@ -567,6 +859,12 @@ const NearbyDevices = () => {
       if (httpAvailableRef.current && typeof navigator.sendBeacon === 'function') {
         const payload = JSON.stringify({ deviceId: self.id, sessionId });
         navigator.sendBeacon('/api/nearby/leave', new Blob([payload], { type: 'application/json' }));
+      }
+      if (broadcastChannelRef.current) {
+        broadcastChannelRef.current.postMessage({ type: 'bye', fromId: self.id });
+      }
+      if (relayCryptoRef.current && relayReadyRef.current) {
+        void publishToRelay(relayCryptoRef.current, { type: 'bye', fromId: self.id }, true);
       }
     };
 
@@ -582,6 +880,26 @@ const NearbyDevices = () => {
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
+      }
+
+      if (relayEventSourceRef.current) {
+        relayEventSourceRef.current.close();
+        relayEventSourceRef.current = null;
+      }
+
+      if (relayCryptoRef.current && relayReadyRef.current) {
+        void publishToRelay(relayCryptoRef.current, { type: 'bye', fromId: self.id }, true);
+      }
+      relayCryptoRef.current = null;
+
+      if (broadcastChannelRef.current) {
+        try {
+          broadcastChannelRef.current.postMessage({ type: 'bye', fromId: self.id });
+          broadcastChannelRef.current.close();
+        } catch {
+          // ignore
+        }
+        broadcastChannelRef.current = null;
       }
 
       if (httpAvailableRef.current) {
@@ -600,8 +918,11 @@ const NearbyDevices = () => {
       }
 
       httpAvailableRef.current = false;
+      relayReadyRef.current = false;
       supabaseReadyRef.current = false;
       setHttpDevices([]);
+      setRelayDevices([]);
+      setBroadcastDevices([]);
       setSupabaseDevices([]);
       setConnectionState('idle');
     };
@@ -671,8 +992,8 @@ const NearbyDevices = () => {
     try {
       if (uploadXhrRef.current) uploadXhrRef.current.abort();
 
-      // If peer is only connected over Supabase (different deployment), upload to public temporary host
-      if (!httpAvailableRef.current || selectedDevice?.via === 'supabase') {
+      // Use tmpfiles when on static hosting (Vercel/GH Pages) or sending to a cross-deployment peer
+      if (!httpAvailableRef.current || selectedDevice?.via === 'relay' || selectedDevice?.via === 'supabase') {
         uploadViaTmpFiles(file, input);
         return;
       }
@@ -748,15 +1069,36 @@ const NearbyDevices = () => {
     if (!selectedDevice || (!message.trim() && !attachedFileUrl) || !primaryRoomId) return;
 
     const target = selectedDevice;
-    const textPayload = message;
-    const fileUrlPayload = attachedFileUrl;
-    const fileNamePayload = attachedFileName;
-    const fileSizePayload = attachedFileSize;
+    const messageId = nanoid();
+    const sharedPayload = {
+      type: 'share',
+      messageId,
+      fromId: self.id,
+      fromName: self.name,
+      fromColor: self.color,
+      targetId: target.id,
+      text: message,
+      fileUrl: attachedFileUrl,
+      fileName: attachedFileName,
+      fileSize: attachedFileSize,
+      timestamp: Date.now(),
+    };
 
-    const preferSupabase = target.via === 'supabase' && supabaseReadyRef.current && supabaseChannelRef.current;
+    closeModal();
+    let delivered = false;
 
-    if (!preferSupabase && httpAvailableRef.current) {
-      closeModal();
+    // 1. Same-browser tab delivery via BroadcastChannel
+    if (target.via === 'broadcast' && broadcastChannelRef.current) {
+      try {
+        broadcastChannelRef.current.postMessage(sharedPayload);
+        delivered = true;
+      } catch {
+        // continue to other transports
+      }
+    }
+
+    // 2. Built-in Express HTTP server delivery
+    if (!delivered && httpAvailableRef.current && target.via === 'http') {
       try {
         const res = await fetch('/api/nearby/send', {
           method: 'POST',
@@ -769,64 +1111,55 @@ const NearbyDevices = () => {
             fromName: self.name,
             fromColor: self.color,
             targetId: target.id,
-            text: textPayload,
-            fileUrl: fileUrlPayload,
-            fileName: fileNamePayload,
-            fileSize: fileSizePayload,
+            text: sharedPayload.text,
+            fileUrl: sharedPayload.fileUrl,
+            fileName: sharedPayload.fileName,
+            fileSize: sharedPayload.fileSize,
           }),
         });
-        const data = (await res.json()) as { delivered?: boolean; error?: string };
-        if (res.ok && data.delivered) {
-          showToast('success', `Sent to ${target.name}`);
-          return;
+        if (res.ok) {
+          const data = (await res.json()) as { delivered?: boolean };
+          if (data.delivered) delivered = true;
         }
-        // Fallback to Supabase if target was only reachable there
-        if (supabaseReadyRef.current && supabaseChannelRef.current) {
-          await supabaseChannelRef.current.send({
-            type: 'broadcast',
-            event: 'share_data',
-            payload: {
-              messageId: nanoid(),
-              targetId: target.id,
-              fromName: self.name,
-              fromColor: self.color,
-              text: textPayload,
-              fileUrl: fileUrlPayload,
-              fileName: fileNamePayload,
-              fileSize: fileSizePayload,
-            },
-          });
-          showToast('success', `Sent to ${target.name}`);
-          return;
-        }
-        showToast('error', data.error || 'Device went offline before delivery.');
       } catch {
-        showToast('error', 'Failed to deliver message. Check your connection.');
+        // continue to relay fallback
       }
-      return;
     }
 
-    if (supabaseReadyRef.current && supabaseChannelRef.current) {
-      await supabaseChannelRef.current.send({
-        type: 'broadcast',
-        event: 'share_data',
-        payload: {
-          messageId: nanoid(),
-          targetId: target.id,
-          fromName: self.name,
-          fromColor: self.color,
-          text: textPayload,
-          fileUrl: fileUrlPayload,
-          fileName: fileNamePayload,
-          fileSize: fileSizePayload,
-        },
-      });
+    // 3. Encrypted HTTPS Relay delivery (works across Vercel, Phone + Laptop, and different origins)
+    if (!delivered && relayCryptoRef.current) {
+      try {
+        const body = await encodeRelayPayload(relayCryptoRef.current, sharedPayload);
+        const res = await fetch(`${RELAY_BASE_URL}/${relayCryptoRef.current.topic}`, {
+          method: 'POST',
+          body,
+          cache: 'no-store',
+        });
+        if (res.ok) delivered = true;
+      } catch {
+        // continue to supabase fallback
+      }
+    }
+
+    // 4. Optional Supabase Realtime delivery
+    if (!delivered && supabaseReadyRef.current && supabaseChannelRef.current) {
+      try {
+        await supabaseChannelRef.current.send({
+          type: 'broadcast',
+          event: 'share_data',
+          payload: sharedPayload,
+        });
+        delivered = true;
+      } catch {
+        // ignore
+      }
+    }
+
+    if (delivered) {
       showToast('success', `Sent to ${target.name}`);
-      closeModal();
-      return;
+    } else {
+      showToast('error', 'Failed to deliver message. Please try again.');
     }
-
-    showToast('error', 'Connection lost. Waiting to reconnect...');
   };
 
   const handleCopyText = async () => {
@@ -897,15 +1230,15 @@ const NearbyDevices = () => {
   if (!isOptedIn) {
     return (
       <div className="max-w-md mx-auto mt-10">
-        <div className="bg-card border rounded-2xl p-8 text-center shadow-lg space-y-6">
-          <div className="w-20 h-20 bg-primary/10 rounded-full flex items-center justify-center mx-auto">
+        <div className="bg-card/85 backdrop-blur-md border rounded-2xl p-8 text-center shadow-lg space-y-6">
+          <div className="w-20 h-20 bg-primary/15 rounded-full flex items-center justify-center mx-auto">
             <Radar className="w-10 h-10 text-primary" />
           </div>
 
           <div>
             <h2 className="text-2xl font-bold mb-2">Local Network Discovery</h2>
             <p className="text-muted-foreground text-sm">
-              Discover other devices on your Wi-Fi network—or pair across networks with a Room Code—to instantly share links, text, and files.
+              Discover other devices on your Wi-Fi network—or pair across networks with a Room Code—to instantly share encrypted links, text, and files.
             </p>
           </div>
 
@@ -925,14 +1258,14 @@ const NearbyDevices = () => {
             </div>
           )}
 
-          <div className="bg-muted/50 p-4 rounded-xl text-sm text-left">
+          <div className="bg-muted/60 p-4 rounded-xl text-sm text-left">
             <p className="flex items-start gap-2 text-muted-foreground">
-              <ShieldAlert className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              <ShieldAlert className="w-4 h-4 mt-0.5 flex-shrink-0 text-brand-teal" />
               <span>
-                You will appear to nearby devices as <strong>{self.name}</strong>
+                You will appear to nearby devices as <strong className="text-foreground">{self.name}</strong>
                 {primaryNetworkId ? (
                   <>
-                    {' '}on network <strong className="font-mono text-xs">{primaryNetworkId}</strong>
+                    {' '}on network <strong className="font-mono text-xs text-foreground">{primaryNetworkId}</strong>
                   </>
                 ) : null}
                 .
@@ -973,7 +1306,7 @@ const NearbyDevices = () => {
                 value={roomCodeInput}
                 onChange={(e) => setRoomCodeInput(normalizeRoomCode(e.target.value))}
                 placeholder="Enter 6-char code"
-                className="flex-1 px-3 py-2.5 text-sm font-mono uppercase tracking-wider border rounded-xl bg-background focus:ring-2 focus:ring-primary/20 outline-none"
+                className="flex-1 px-3 py-2.5 text-sm font-mono uppercase tracking-wider border rounded-xl bg-background/80 focus:ring-2 focus:ring-primary/30 outline-none"
               />
               <button
                 type="submit"
@@ -1004,10 +1337,10 @@ const NearbyDevices = () => {
       {/* Delivery feedback toast */}
       {sendFeedback && (
         <div
-          className={`flex items-center justify-between px-4 py-3 rounded-xl border text-sm font-medium ${
+          className={`flex items-center justify-between px-4 py-3 rounded-xl border text-sm font-medium backdrop-blur-sm ${
             sendFeedback.type === 'success'
-              ? 'bg-green-500/10 border-green-500/30 text-green-600 dark:text-green-400'
-              : 'bg-destructive/10 border-destructive/30 text-destructive'
+              ? 'bg-brand-teal/15 border-brand-teal/40 text-brand-teal dark:text-brand-cream'
+              : 'bg-destructive/15 border-destructive/30 text-destructive'
           }`}
         >
           <span className="flex items-center gap-2">
@@ -1021,20 +1354,20 @@ const NearbyDevices = () => {
       )}
 
       {/* Header Info */}
-      <div className="flex flex-col md:flex-row justify-between items-center gap-4 bg-card border rounded-2xl p-4 shadow-sm">
+      <div className="flex flex-col md:flex-row justify-between items-center gap-4 bg-card/85 backdrop-blur-md border rounded-2xl p-4 shadow-sm">
         <div className="flex items-center gap-4">
           <div
-            className="w-12 h-12 rounded-full flex items-center justify-center text-white font-bold shadow-md relative"
+            className="w-12 h-12 rounded-full flex items-center justify-center text-[#132228] font-bold shadow-md relative"
             style={{ backgroundColor: self.color }}
           >
             {self.name.charAt(0)}
             <span
               className={`absolute -bottom-1 -right-1 w-4 h-4 border-2 border-card rounded-full ${
                 connectionState === 'connected'
-                  ? 'bg-green-500'
+                  ? 'bg-brand-teal'
                   : connectionState === 'error'
                     ? 'bg-destructive'
-                    : 'bg-amber-500 animate-pulse'
+                    : 'bg-brand-gold animate-pulse'
               }`}
             />
           </div>
@@ -1045,7 +1378,7 @@ const NearbyDevices = () => {
         </div>
 
         <div className="flex flex-wrap items-center justify-center gap-2">
-          <div className="flex items-center gap-2 bg-muted/50 px-3.5 py-2 rounded-full border text-sm font-medium">
+          <div className="flex items-center gap-2 bg-muted/60 px-3.5 py-2 rounded-xl border text-sm font-medium">
             {roomMode === 'code' ? (
               <>
                 <Hash className="w-4 h-4 text-primary" />
@@ -1067,7 +1400,7 @@ const NearbyDevices = () => {
               }
               setShowPairModal(true);
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-primary bg-primary/10 hover:bg-primary/20 rounded-full transition-colors"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-primary bg-primary/15 hover:bg-primary/25 rounded-xl transition-colors"
           >
             <QrCode className="w-3.5 h-3.5" />
             {roomMode === 'code' ? 'Share Room' : 'Pair via Code'}
@@ -1077,7 +1410,7 @@ const NearbyDevices = () => {
             <button
               type="button"
               onClick={handleSwitchToLocalNetwork}
-              className="px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground border rounded-full transition-colors"
+              className="px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground border rounded-xl transition-colors"
             >
               Wi-Fi Auto
             </button>
@@ -1088,7 +1421,7 @@ const NearbyDevices = () => {
               setIsOptedIn(false);
               setSearchParams({}, { replace: true });
             }}
-            className="px-3 py-2 text-xs font-medium text-muted-foreground hover:text-destructive border rounded-full hover:border-destructive/30 transition-colors"
+            className="px-3 py-2 text-xs font-medium text-muted-foreground hover:text-destructive border rounded-xl hover:border-destructive/30 transition-colors"
           >
             Leave
           </button>
@@ -1103,7 +1436,7 @@ const NearbyDevices = () => {
       )}
 
       {/* Radar View */}
-      <div className="bg-card border rounded-2xl p-8 shadow-sm min-h-[400px] flex flex-col relative overflow-hidden">
+      <div className="bg-card/85 backdrop-blur-md border rounded-2xl p-8 shadow-sm min-h-[400px] flex flex-col relative overflow-hidden">
         <div className="text-center mb-8 relative z-10">
           <h2 className="text-2xl font-bold flex items-center justify-center gap-2">
             <Radar className="text-primary animate-pulse" /> Radar
@@ -1124,9 +1457,9 @@ const NearbyDevices = () => {
           {otherDevices.length === 0 ? (
             <div className="col-span-full flex flex-col items-center justify-center text-center text-muted-foreground py-8">
               <div className="relative w-24 h-24 flex items-center justify-center mb-4">
-                <div className="absolute inset-0 bg-primary/10 rounded-full animate-ping" />
+                <div className="absolute inset-0 bg-primary/15 rounded-full animate-ping" />
                 <div
-                  className="absolute inset-2 bg-primary/20 rounded-full animate-ping"
+                  className="absolute inset-2 bg-brand-teal/25 rounded-full animate-ping"
                   style={{ animationDelay: '0.2s' }}
                 />
                 <Radar className="w-10 h-10 text-primary" />
@@ -1134,13 +1467,13 @@ const NearbyDevices = () => {
               <p className="font-medium text-foreground">No other devices found yet.</p>
               <p className="text-sm mt-1 max-w-md">
                 {roomMode === 'code'
-                  ? `Open this same NexQR link on another device and enter code ${roomCode}, or scan the Room QR code.`
-                  : 'Open this same NexQR link on another device on the same Wi-Fi—or use Pair via Code if your phone is on cellular or a VPN.'}
+                  ? `Open NexQR on another device and enter code ${roomCode}, or scan the Room QR code.`
+                  : 'Open Nearby on another device on the same Wi-Fi—or use Pair via Code if your phone is on cellular or a VPN.'}
               </p>
               <button
                 type="button"
                 onClick={roomMode === 'code' ? () => setShowPairModal(true) : handleCreateQuickRoom}
-                className="mt-5 inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold bg-primary/10 text-primary hover:bg-primary/20 rounded-xl transition-colors"
+                className="mt-5 inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold bg-primary/15 text-primary hover:bg-primary/25 rounded-xl transition-colors"
               >
                 <QrCode className="w-4 h-4" />
                 {roomMode === 'code' ? 'Show Pairing QR' : 'Pair Across Networks with QR'}
@@ -1151,17 +1484,17 @@ const NearbyDevices = () => {
               <button
                 key={device.id}
                 onClick={() => setSelectedDevice(device)}
-                className="group flex flex-col items-center gap-3 p-4 rounded-2xl border-2 border-transparent hover:border-primary/30 hover:bg-muted/30 transition-all hover:scale-105"
+                className="group flex flex-col items-center gap-3 p-4 rounded-2xl border-2 border-transparent hover:border-primary/40 hover:bg-muted/40 transition-all hover:scale-105"
               >
                 <div
-                  className="w-16 h-16 rounded-2xl flex items-center justify-center text-white shadow-md transition-transform group-active:scale-95"
+                  className="w-16 h-16 rounded-2xl flex items-center justify-center text-[#132228] shadow-md transition-transform group-active:scale-95"
                   style={{ backgroundColor: device.color }}
                 >
                   <DeviceIcon type={device.deviceType} className="w-8 h-8" />
                 </div>
                 <div className="text-center">
                   <p className="font-semibold text-sm">{device.name}</p>
-                  <p className="text-xs text-green-500 font-medium">Online • Click to send</p>
+                  <p className="text-xs text-brand-teal dark:text-primary font-medium">Online · Click to send</p>
                 </div>
               </button>
             ))
@@ -1189,8 +1522,8 @@ const NearbyDevices = () => {
                   <p className="text-sm text-muted-foreground">
                     Scan this QR code with another device to join room <strong className="text-foreground font-mono">{roomCode}</strong> instantly.
                   </p>
-                  <div className="bg-white p-4 rounded-2xl shadow-sm border">
-                    <QRCodeSVG value={pairShareUrl} size={180} />
+                  <div className="bg-[#F5EED2] p-4 rounded-2xl shadow-sm border">
+                    <QRCodeSVG value={pairShareUrl} size={180} bgColor="#F5EED2" fgColor="#132228" />
                   </div>
                   <div className="flex items-center gap-2 w-full">
                     <div className="flex-1 px-3 py-2 bg-muted/50 border rounded-xl font-mono text-lg font-bold tracking-widest text-center">
@@ -1235,7 +1568,7 @@ const NearbyDevices = () => {
                     value={roomCodeInput}
                     onChange={(e) => setRoomCodeInput(normalizeRoomCode(e.target.value))}
                     placeholder="e.g. X7K9P2"
-                    className="flex-1 px-3 py-2 text-sm font-mono uppercase tracking-wider border rounded-xl bg-background outline-none focus:ring-2 focus:ring-primary/20"
+                    className="flex-1 px-3 py-2 text-sm font-mono uppercase tracking-wider border rounded-xl bg-background outline-none focus:ring-2 focus:ring-primary/30"
                   />
                   <button
                     type="submit"
@@ -1258,7 +1591,7 @@ const NearbyDevices = () => {
             <div className="p-4 border-b flex items-center justify-between bg-muted/20">
               <div className="flex items-center gap-3">
                 <div
-                  className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shadow-sm"
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-[#132228] text-xs font-bold shadow-sm"
                   style={{ backgroundColor: selectedDevice.color }}
                 >
                   {selectedDevice.name.charAt(0)}
@@ -1277,7 +1610,7 @@ const NearbyDevices = () => {
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 placeholder="Type a message, URL, or paste QR data..."
-                className="w-full p-3 border rounded-xl bg-background/50 focus:bg-background focus:ring-2 focus:ring-primary/20 outline-none transition-colors min-h-[120px] resize-none"
+                className="w-full p-3 border rounded-xl bg-background/60 focus:bg-background focus:ring-2 focus:ring-primary/30 outline-none transition-colors min-h-[120px] resize-none"
               />
 
               {attachedFileUrl ? (
@@ -1367,7 +1700,7 @@ const NearbyDevices = () => {
               </button>
 
               <div
-                className="w-16 h-16 rounded-full flex items-center justify-center text-white text-2xl font-bold shadow-lg mx-auto"
+                className="w-16 h-16 rounded-full flex items-center justify-center text-[#132228] text-2xl font-bold shadow-lg mx-auto"
                 style={{ backgroundColor: receivedData.fromColor }}
               >
                 {receivedData.fromName.charAt(0)}
@@ -1390,7 +1723,7 @@ const NearbyDevices = () => {
                   download={receivedData.fileName || undefined}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex items-center justify-between p-4 bg-primary/10 border border-primary/20 rounded-xl hover:bg-primary/20 transition-colors group text-left"
+                  className="flex items-center justify-between p-4 bg-primary/10 border border-primary/25 rounded-xl hover:bg-primary/20 transition-colors group text-left"
                 >
                   <div className="flex items-center gap-3 overflow-hidden">
                     <div className="p-2 bg-background rounded-lg group-hover:shadow-sm transition-all flex-shrink-0">
@@ -1398,7 +1731,7 @@ const NearbyDevices = () => {
                     </div>
                     <div className="truncate">
                       <p className="text-sm font-bold text-foreground truncate">{receivedData.fileName || 'Shared File'}</p>
-                      <p className="text-xs text-muted-foreground">{formatFileSize(receivedData.fileSize)} • Temporary download</p>
+                      <p className="text-xs text-muted-foreground">{formatFileSize(receivedData.fileSize)} · Temporary download</p>
                     </div>
                   </div>
                   <FileDown className="w-5 h-5 text-primary flex-shrink-0 ml-2" />

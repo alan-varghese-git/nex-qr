@@ -15,11 +15,11 @@ const Settings = () => {
   const { user } = useAuth();
   
   // Theme state
-  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'system');
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark');
   
   // QR Defaults (loaded from localStorage)
-  const [defaultFgColor, setDefaultFgColor] = useState(() => localStorage.getItem('defaultFgColor') || '#000000');
-  const [defaultBgColor, setDefaultBgColor] = useState(() => localStorage.getItem('defaultBgColor') || '#ffffff');
+  const [defaultFgColor, setDefaultFgColor] = useState(() => localStorage.getItem('defaultFgColor') || '#132228');
+  const [defaultBgColor, setDefaultBgColor] = useState(() => localStorage.getItem('defaultBgColor') || '#F5EED2');
   const [defaultFormat, setDefaultFormat] = useState(() => localStorage.getItem('defaultFormat') || 'png');
   
   // Scanner preferences (loaded from localStorage)
@@ -40,7 +40,7 @@ const Settings = () => {
 
   useEffect(() => {
     const syncFromExternal = () => {
-      setTheme(localStorage.getItem('theme') || 'system');
+      setTheme(localStorage.getItem('theme') || 'dark');
     };
     window.addEventListener('theme-change', syncFromExternal);
     window.addEventListener('storage', syncFromExternal);

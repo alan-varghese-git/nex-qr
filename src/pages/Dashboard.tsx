@@ -218,22 +218,22 @@ const Dashboard = () => {
             <h2 className="text-3xl font-bold mt-1">{qrcodes.length}</h2>
           </div>
         </div>
-        <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
-          <div className="p-4 bg-green-500/10 rounded-xl text-green-600">
+        <div className="bg-card/85 backdrop-blur-sm border rounded-2xl p-6 shadow-sm flex items-center gap-4">
+          <div className="p-4 bg-brand-teal/15 rounded-xl text-brand-teal">
             <MousePointerClick size={24} />
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Total Scans</p>
-            <h2 className="text-3xl font-bold mt-1">{totalScans}</h2>
+            <h2 className="text-3xl font-bold mt-1 tabular-nums">{totalScans}</h2>
           </div>
         </div>
-        <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
-          <div className="p-4 bg-blue-500/10 rounded-xl text-blue-600">
+        <div className="bg-card/85 backdrop-blur-sm border rounded-2xl p-6 shadow-sm flex items-center gap-4">
+          <div className="p-4 bg-brand-gold/15 rounded-xl text-brand-gold">
             <Database size={24} />
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Active Dynamic QRs</p>
-            <h2 className="text-3xl font-bold mt-1">{activeCount}</h2>
+            <h2 className="text-3xl font-bold mt-1 tabular-nums">{activeCount}</h2>
           </div>
         </div>
       </div>

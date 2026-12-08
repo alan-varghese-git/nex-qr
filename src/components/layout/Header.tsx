@@ -4,10 +4,9 @@ import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 
 const getInitialDarkMode = () => {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined') return true;
   const savedTheme = localStorage.getItem('theme');
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  return savedTheme === 'dark' || (!savedTheme && prefersDark);
+  return savedTheme ? savedTheme === 'dark' : true;
 };
 
 const Header = () => {
@@ -41,9 +40,9 @@ const Header = () => {
   };
 
   return (
-    <header className="border-b bg-card sticky top-0 z-50">
-      <div className="container mx-auto px-4 h-16 flex items-center justify-between">
-        <Link to="/" className="flex items-center space-x-2 text-primary hover:opacity-90 transition-opacity">
+    <header className="border-b border-border/70 bg-card/80 backdrop-blur-md sticky top-0 z-50">
+      <div className="container mx-auto px-4 h-16 flex items-center justify-between gap-6">
+        <Link to="/" className="flex items-center space-x-2 text-primary hover:opacity-90 transition-opacity whitespace-nowrap shrink-0">
           <QrCode size={28} />
           <span className="text-xl font-bold tracking-tight">NexQR</span>
         </Link>
