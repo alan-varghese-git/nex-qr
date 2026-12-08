@@ -8,19 +8,29 @@ interface AdvancedQRCodeProps {
 
 export const AdvancedQRCode = ({ options, qrCodeRef }: AdvancedQRCodeProps) => {
   const ref = useRef<HTMLDivElement>(null);
-  const [qrCode] = useState<QRCodeStyling>(() => new QRCodeStyling(options));
+  const [qrCode] = useState<QRCodeStyling>(() => new QRCodeStyling({ ...options, data: options.data || ' ' }));
 
   useEffect(() => {
-    if (ref.current) {
-      ref.current.innerHTML = ''; // Clear previous renders in dev mode strict mode
-      qrCode.append(ref.current);
+    const container = ref.current;
+    if (container) {
+      container.innerHTML = ''; // Clear previous renders in dev mode strict mode
+      qrCode.append(container);
     }
+    return () => {
+      if (container) {
+        container.innerHTML = '';
+      }
+    };
   }, [qrCode]);
 
   useEffect(() => {
-    qrCode.update(options);
+    try {
+      qrCode.update(options);
+    } catch (err) {
+      console.error('Failed to render QR code:', err);
+    }
   }, [qrCode, options]);
-  
+
   useEffect(() => {
     if (qrCodeRef) {
       qrCodeRef.current = qrCode;

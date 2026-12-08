@@ -1,57 +1,76 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '../supabase';
-import { Loader2, ShieldAlert, Search, Trash2, Lock, Unlock, Eye, Globe } from 'lucide-react';
+import { Loader2, ShieldAlert, Search, Trash2, Lock, Unlock, Eye, Globe, AlertCircle } from 'lucide-react';
 
 interface GlobalQRCode {
   short_id: string;
-  short_short_id: string;
   type: string;
   original_url: string | null;
   scans: number;
-  uid?: string | null;
+  user_id?: string | null;
   is_locked?: boolean;
-  created_at: any;
+  created_at: string;
 }
 
 const Admin = () => {
   const [qrcodes, setQrcodes] = useState<GlobalQRCode[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-
-  const fetchGlobalQRs = async () => {
-    try {
-      const { data, error } = await supabase.from('qrcodes').select('*').order('created_at', { ascending: false });
-      if (error) throw error;
-      setQrcodes(data as GlobalQRCode[]);
-    } catch (err) {
-      console.error('Failed to fetch global QRs', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchGlobalQRs();
+    let active = true;
+
+    const loadGlobalQRs = async () => {
+      try {
+        const { data, error: fetchError } = await supabase
+          .from('qrcodes')
+          .select('*')
+          .order('created_at', { ascending: false });
+        if (fetchError) throw fetchError;
+        if (active) setQrcodes((data || []) as GlobalQRCode[]);
+      } catch (err) {
+        console.error('Failed to fetch global QRs', err);
+        if (active) setError('Failed to fetch global QR registry.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    loadGlobalQRs();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleToggleLock = async (qr: GlobalQRCode) => {
+    setError('');
     try {
-      const { error } = await supabase.from('qrcodes').update({ is_locked: !qr.is_locked }).eq('short_id', qr.short_id);
-      if (error) throw error;
-      setQrcodes(prev => prev.map(q => q.short_id === qr.short_id ? { ...q, is_locked: !q.is_locked } : q));
+      const { error: updateError } = await supabase
+        .from('qrcodes')
+        .update({ is_locked: !qr.is_locked })
+        .eq('short_id', qr.short_id);
+      if (updateError) throw updateError;
+      setQrcodes((prev) =>
+        prev.map((q) => (q.short_id === qr.short_id ? { ...q, is_locked: !q.is_locked } : q))
+      );
     } catch (err) {
       console.error(err);
+      setError('Failed to update lock status.');
     }
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Admin Delete: Permanent removal of this QR code from system?')) return;
+    setError('');
     try {
-      const { error } = await supabase.from('qrcodes').delete().eq('short_id', id);
-      if(error) throw error;
-      setQrcodes(prev => prev.filter(q => q.short_id !== id));
+      const { error: deleteError } = await supabase.from('qrcodes').delete().eq('short_id', id);
+      if (deleteError) throw deleteError;
+      setQrcodes((prev) => prev.filter((q) => q.short_id !== id));
+      setConfirmDeleteId(null);
     } catch (err) {
       console.error(err);
+      setError('Failed to delete QR code.');
     }
   };
 
@@ -63,10 +82,11 @@ const Admin = () => {
     );
   }
 
-  const filteredQRs = qrcodes.filter(q => 
-    q.short_id.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (q.original_url && q.original_url.toLowerCase().includes(searchTerm.toLowerCase())) ||
-    q.type.toLowerCase().includes(searchTerm.toLowerCase())
+  const query = searchTerm.toLowerCase();
+  const filteredQRs = qrcodes.filter((q) =>
+    (q.short_id || '').toLowerCase().includes(query) ||
+    (q.original_url || '').toLowerCase().includes(query) ||
+    (q.type || '').toLowerCase().includes(query)
   );
 
   const totalGlobalScans = qrcodes.reduce((sum, q) => sum + (q.scans || 0), 0);
@@ -84,6 +104,13 @@ const Admin = () => {
           </div>
         </div>
       </div>
+
+      {error && (
+        <div className="flex items-center gap-2 p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-sm text-destructive">
+          <AlertCircle size={16} className="flex-shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
@@ -110,7 +137,7 @@ const Admin = () => {
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Moderated / Disabled</p>
-            <h2 className="text-3xl font-bold mt-1">{qrcodes.filter(q => q.is_locked).length}</h2>
+            <h2 className="text-3xl font-bold mt-1">{qrcodes.filter((q) => q.is_locked).length}</h2>
           </div>
         </div>
       </div>
@@ -137,13 +164,13 @@ const Admin = () => {
                 <th className="px-6 py-4 font-medium">Short ID</th>
                 <th className="px-6 py-4 font-medium">Type</th>
                 <th className="px-6 py-4 font-medium">Destination</th>
-                <th className="px-6 py-4 font-medium">User UID</th>
+                <th className="px-6 py-4 font-medium">User ID</th>
                 <th className="px-6 py-4 font-medium">Scans</th>
                 <th className="px-6 py-4 font-medium text-right">Moderation Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y">
-              {filteredQRs.map(qr => (
+              {filteredQRs.map((qr) => (
                 <tr key={qr.short_id} className="hover:bg-muted/30 transition-colors">
                   <td className="px-6 py-4 font-mono font-medium">{qr.short_id}</td>
                   <td className="px-6 py-4">
@@ -153,24 +180,43 @@ const Admin = () => {
                   </td>
                   <td className="px-6 py-4 max-w-[200px] truncate">{qr.original_url || 'Raw Payload'}</td>
                   <td className="px-6 py-4 font-mono text-xs text-muted-foreground">
-                    {qr.uid ? qr.uid.substring(0, 10) + '...' : 'Anonymous'}
+                    {qr.user_id ? `${qr.user_id.substring(0, 10)}...` : 'Anonymous'}
                   </td>
                   <td className="px-6 py-4 font-semibold">{qr.scans || 0}</td>
-                  <td className="px-6 py-4 text-right space-x-2">
-                    <button
-                      onClick={() => handleToggleLock(qr)}
-                      className={`p-2 rounded-lg border transition-colors ${qr.is_locked ? 'bg-amber-500/10 text-amber-600 border-amber-500/30' : 'hover:bg-muted text-muted-foreground'}`}
-                      title={qr.is_locked ? "Unlock QR" : "Lock/Disable QR"}
-                    >
-                      {qr.is_locked ? <Lock size={16} /> : <Unlock size={16} />}
-                    </button>
-                    <button
-                      onClick={() => handleDelete(qr.short_id)}
-                      className="p-2 hover:bg-destructive/10 rounded-lg text-destructive border border-destructive/20 transition-colors"
-                      title="Delete QR"
-                    >
-                      <Trash2 size={16} />
-                    </button>
+                  <td className="px-6 py-4 text-right">
+                    <div className="inline-flex items-center gap-2">
+                      <button
+                        onClick={() => handleToggleLock(qr)}
+                        className={`p-2 rounded-lg border transition-colors ${qr.is_locked ? 'bg-amber-500/10 text-amber-600 border-amber-500/30' : 'hover:bg-muted text-muted-foreground'}`}
+                        title={qr.is_locked ? 'Unlock QR' : 'Lock/Disable QR'}
+                      >
+                        {qr.is_locked ? <Lock size={16} /> : <Unlock size={16} />}
+                      </button>
+                      {confirmDeleteId === qr.short_id ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => handleDelete(qr.short_id)}
+                            className="px-2 py-1 text-xs font-medium bg-destructive text-destructive-foreground rounded hover:bg-destructive/90"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2 py-1 text-xs font-medium border rounded hover:bg-muted"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          onClick={() => setConfirmDeleteId(qr.short_id)}
+                          className="p-2 hover:bg-destructive/10 rounded-lg text-destructive border border-destructive/20 transition-colors"
+                          title="Delete QR"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}

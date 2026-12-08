@@ -1,38 +1,101 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Camera, Image as ImageIcon, Copy, ExternalLink, RefreshCw } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Camera, Image as ImageIcon, Copy, Check, ExternalLink, RefreshCw, AlertCircle } from 'lucide-react';
 import { Html5QrcodeScanner, Html5Qrcode } from 'html5-qrcode';
 import { useNavigate } from 'react-router-dom';
 
+const readStoredBool = (key: string, fallback: boolean): boolean => {
+  try {
+    const val = localStorage.getItem(key);
+    return val !== null ? Boolean(JSON.parse(val)) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const playChime = () => {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.15);
+    osc.onended = () => {
+      ctx.close().catch(() => {});
+    };
+  } catch {
+    // Audio playback may be blocked until user interaction
+  }
+};
+
+const isValidHttpUrl = (value: string): boolean => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
 const QRScanner = () => {
   const [scanResult, setScanResult] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<'camera' | 'image'>('camera');
   const [isScanning, setIsScanning] = useState(false);
+  const [cameraSession, setCameraSession] = useState(0);
   const scannerRef = useRef<Html5QrcodeScanner | null>(null);
+  const activeTabRef = useRef<'camera' | 'image'>(activeTab);
   const navigate = useNavigate();
 
-  const handleScanSuccess = (decodedText: string) => {
-    // Check if it's an internal link
-    if (decodedText.includes(window.location.origin) || decodedText.includes('nex-qr.vercel.app')) {
-      try {
-        const url = new URL(decodedText);
-        if (url.hash) {
-          if (scannerRef.current && activeTab === 'camera') {
-            scannerRef.current.clear().catch(console.error);
-          }
-          navigate(url.hash.replace('#', ''));
-          return;
-        }
-      } catch (e) {
-        // Ignore URL parsing errors
-      }
-    }
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
-    setScanResult(decodedText);
-    setIsScanning(false);
-    if (scannerRef.current && activeTab === 'camera') {
-      scannerRef.current.clear().catch(console.error);
-    }
-  };
+  const handleScanSuccess = useCallback(
+    (decodedText: string) => {
+      setScanError(null);
+      if (readStoredBool('playScanSound', true)) {
+        playChime();
+      }
+
+      const autoOpenLinks = readStoredBool('autoOpenLinks', true);
+
+      // Check if it's an internal app link
+      if (autoOpenLinks) {
+        try {
+          const url = new URL(decodedText);
+          const isInternalHost =
+            url.origin === window.location.origin || url.hostname === 'nex-qr.vercel.app';
+          if (isInternalHost && url.hash.startsWith('#/')) {
+            if (scannerRef.current && activeTabRef.current === 'camera') {
+              scannerRef.current.clear().catch(() => {});
+              scannerRef.current = null;
+            }
+            navigate(url.hash.slice(1));
+            return;
+          }
+        } catch {
+          // Not a valid URL; treat as plain scanned text
+        }
+      }
+
+      setScanResult(decodedText);
+      setIsScanning(false);
+      if (scannerRef.current && activeTabRef.current === 'camera') {
+        scannerRef.current.clear().catch(() => {});
+        scannerRef.current = null;
+      }
+    },
+    [navigate]
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -43,70 +106,77 @@ const QRScanner = () => {
         try {
           if (!scannerRef.current) {
             scannerRef.current = new Html5QrcodeScanner(
-              "qr-reader",
+              'qr-reader',
               { fps: 10, qrbox: { width: 250, height: 250 } },
               false
             );
           }
-          
-          scannerRef.current.render(
-            handleScanSuccess,
-            (_error) => {
-              // Ignore scan errors
-            }
-          );
+
+          scannerRef.current.render(handleScanSuccess, () => {
+            // Ignore frame-by-frame decode misses
+          });
           setIsScanning(true);
-        } catch (e) {
-          console.error("Scanner init error", e);
+        } catch (err) {
+          console.error('Scanner init error', err);
+          setScanError('Could not initialize camera scanner.');
         }
       };
 
-      const timer = setTimeout(startScanner, 100);
+      const timer = window.setTimeout(startScanner, 100);
       return () => {
         mounted = false;
-        clearTimeout(timer);
+        window.clearTimeout(timer);
         if (scannerRef.current) {
-          scannerRef.current.clear().catch(console.error);
+          scannerRef.current.clear().catch(() => {});
           scannerRef.current = null;
         }
       };
     }
-  }, [activeTab]);
+  }, [activeTab, cameraSession, handleScanSuccess]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      const file = e.target.files[0];
-      const html5QrCode = new Html5Qrcode("image-qr-reader");
+    const input = e.target;
+    if (input.files && input.files.length > 0) {
+      const file = input.files[0];
+      setScanError(null);
+      const html5QrCode = new Html5Qrcode('image-qr-reader');
       try {
-        const result = await html5QrCode.scanFile(file, true);
+        const result = await html5QrCode.scanFile(file, false);
         handleScanSuccess(result);
       } catch (err) {
-        alert('No QR code found in the image.');
+        console.error('Image QR scan failed:', err);
+        setScanError('No QR code found in the selected image.');
         setScanResult(null);
+      } finally {
+        try {
+          html5QrCode.clear();
+        } catch {
+          // Ignore cleanup errors if element was not populated
+        }
+        input.value = '';
       }
     }
   };
 
-  const handleCopy = () => {
-    if (scanResult) {
-      navigator.clipboard.writeText(scanResult);
-      alert('Copied to clipboard!');
-    }
-  };
-
-  const handleOpen = () => {
-    if (scanResult && (scanResult.startsWith('http://') || scanResult.startsWith('https://'))) {
-      window.open(scanResult, '_blank');
-    } else {
-      alert('Result is not a valid URL.');
+  const handleCopy = async () => {
+    if (!scanResult) return;
+    try {
+      await navigator.clipboard.writeText(scanResult);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      console.error('Copy failed:', err);
+      setScanError('Could not copy to clipboard.');
     }
   };
 
   const resetCamera = () => {
     setScanResult(null);
-    setActiveTab('image');
-    setTimeout(() => setActiveTab('camera'), 50);
+    setScanError(null);
+    setCameraSession((prev) => prev + 1);
   };
+
+  const resultIsUrl = scanResult ? isValidHttpUrl(scanResult) : false;
 
   return (
     <div className="max-w-3xl mx-auto space-y-8">
@@ -118,7 +188,7 @@ const QRScanner = () => {
       <div className="bg-card border rounded-xl overflow-hidden shadow-sm">
         <div className="flex border-b">
           <button 
-            onClick={() => { setActiveTab('camera'); setScanResult(null); }}
+            onClick={() => { setActiveTab('camera'); setScanResult(null); setScanError(null); }}
             className={`flex-1 py-4 flex items-center justify-center gap-2 font-medium ${
               activeTab === 'camera' 
                 ? 'bg-background text-primary border-b-2 border-primary' 
@@ -129,7 +199,7 @@ const QRScanner = () => {
             Camera
           </button>
           <button 
-            onClick={() => { setActiveTab('image'); setScanResult(null); }}
+            onClick={() => { setActiveTab('image'); setScanResult(null); setScanError(null); }}
             className={`flex-1 py-4 flex items-center justify-center gap-2 font-medium ${
               activeTab === 'image' 
                 ? 'bg-background text-primary border-b-2 border-primary' 
@@ -174,24 +244,48 @@ const QRScanner = () => {
               </label>
             </div>
           )}
+
+          {scanError && (
+            <div className="mt-4 w-full max-w-md flex items-center gap-2 p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-sm text-destructive">
+              <AlertCircle size={16} className="flex-shrink-0" />
+              <span>{scanError}</span>
+            </div>
+          )}
         </div>
       </div>
 
       {scanResult && (
-        <div className="bg-card border rounded-xl p-6 shadow-sm space-y-4 animate-in fade-in slide-in-from-bottom-4">
+        <div className="bg-card border rounded-xl p-6 shadow-sm space-y-4">
           <h3 className="font-semibold text-lg">Scan Result</h3>
           <div className="p-4 bg-muted rounded-lg break-all font-mono text-sm">
             {scanResult}
           </div>
           <div className="flex gap-3">
             <button onClick={handleCopy} className="flex-1 flex items-center justify-center gap-2 bg-secondary text-secondary-foreground py-2.5 rounded-lg font-medium hover:bg-secondary/80 transition-colors">
-              <Copy size={18} />
-              Copy
+              {copied ? <Check size={18} className="text-green-600" /> : <Copy size={18} />}
+              {copied ? 'Copied!' : 'Copy'}
             </button>
-            <button onClick={handleOpen} className="flex-1 flex items-center justify-center gap-2 bg-primary text-primary-foreground py-2.5 rounded-lg font-medium hover:bg-primary/90 transition-colors">
-              <ExternalLink size={18} />
-              Open
-            </button>
+            {resultIsUrl ? (
+              <a
+                href={scanResult}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 flex items-center justify-center gap-2 bg-primary text-primary-foreground py-2.5 rounded-lg font-medium hover:bg-primary/90 transition-colors"
+              >
+                <ExternalLink size={18} />
+                Open Link
+              </a>
+            ) : (
+              <button
+                type="button"
+                disabled
+                className="flex-1 flex items-center justify-center gap-2 bg-muted text-muted-foreground py-2.5 rounded-lg font-medium cursor-not-allowed opacity-60"
+                title="Scanned content is not an HTTP(S) URL"
+              >
+                <ExternalLink size={18} />
+                Not a URL
+              </button>
+            )}
           </div>
         </div>
       )}

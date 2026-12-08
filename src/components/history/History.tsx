@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Search, Trash2, ExternalLink, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
-import { supabase } from '../../supabase';
-import { useAuth } from '../../contexts/AuthProvider';
+import { Link } from 'react-router-dom';
+import { isSupabaseConfigured, supabase } from '../../supabase';
+import { useAuth } from '../../contexts/AuthContext';
 
 interface ScanAnalytics {
-  ip: string;
-  userAgent: string;
+  ip?: string;
+  userAgent?: string;
   browser: string;
   os: string;
   device: string;
@@ -14,10 +15,9 @@ interface ScanAnalytics {
 
 interface HistoryItem {
   short_id: string;
-  shortshort_id: string;
   type: string;
-  original_url?: string;
-  data?: any;
+  original_url?: string | null;
+  data?: { raw?: string } | null;
   scans: number;
   analytics?: ScanAnalytics[];
   created_at: string;
@@ -26,62 +26,83 @@ interface HistoryItem {
 const History = () => {
   const { user } = useAuth();
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(Boolean(user && isSupabaseConfigured));
   const [error, setError] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchHistory();
-  }, [user]);
+    let active = true;
 
-  const fetchHistory = async () => {
-    if (!user) {
-      setHistory([]);
-      setIsLoading(false);
-      return;
-    }
-    try {
-      setIsLoading(true);
-      const { data, error } = await supabase
-        .from('qrcodes')
-        .select('*')
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      setHistory(data as HistoryItem[]);
-    } catch (err) {
-      console.error(err);
-      setError('Could not fetch history from Firebase.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
+    const loadHistory = async () => {
+      if (!user) {
+        if (active) {
+          setHistory([]);
+          setError('');
+          setIsLoading(false);
+        }
+        return;
+      }
+
+      if (!isSupabaseConfigured) {
+        if (active) {
+          setError('Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
+          setIsLoading(false);
+        }
+        return;
+      }
+
+      try {
+        setIsLoading(true);
+        setError('');
+        const { data, error: fetchError } = await supabase
+          .from('qrcodes')
+          .select('*')
+          .eq('user_id', user.id)
+          .order('created_at', { ascending: false });
+        if (fetchError) throw fetchError;
+        if (active) setHistory((data || []) as HistoryItem[]);
+      } catch (err) {
+        console.error(err);
+        if (active) setError('Could not fetch history from Supabase.');
+      } finally {
+        if (active) setIsLoading(false);
+      }
+    };
+
+    loadHistory();
+    return () => {
+      active = false;
+    };
+  }, [user]);
 
   const handleDelete = async (e: React.MouseEvent, shortId: string) => {
     e.stopPropagation();
-    if (!window.confirm('Are you sure you want to delete this QR code?')) return;
     try {
-      const { error } = await supabase.from('qrcodes').delete().eq('short_id', shortId);
-      if(error) throw error;
-      setHistory(history.filter(item => item.short_id !== shortId));
+      const { error: deleteError } = await supabase.from('qrcodes').delete().eq('short_id', shortId);
+      if (deleteError) throw deleteError;
+      setHistory((prev) => prev.filter((item) => item.short_id !== shortId));
+      setConfirmDeleteId(null);
     } catch (err) {
       console.error('Error deleting document: ', err);
-      alert('Failed to delete QR code.');
+      setError('Failed to delete QR code.');
     }
   };
 
-  const filteredHistory = history.filter(item => 
-    item.type.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    (item.original_url && item.original_url.toLowerCase().includes(searchQuery.toLowerCase())) ||
-    item.short_id.toLowerCase().includes(searchQuery.toLowerCase())
+  const query = searchQuery.toLowerCase();
+  const filteredHistory = history.filter((item) =>
+    (item.type || '').toLowerCase().includes(query) ||
+    (item.original_url || '').toLowerCase().includes(query) ||
+    (item.data?.raw || '').toLowerCase().includes(query) ||
+    (item.short_id || '').toLowerCase().includes(query)
   );
 
   return (
     <div className="max-w-4xl mx-auto space-y-8">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h2 className="text-3xl font-bold tracking-tight">QR History & Analytics</h2>
+          <h2 className="text-3xl font-bold tracking-tight">QR History &amp; Analytics</h2>
           <p className="text-muted-foreground">Manage your dynamic QR codes and view detailed scan data.</p>
         </div>
         
@@ -102,10 +123,20 @@ const History = () => {
           <div className="flex justify-center items-center p-12 text-muted-foreground">
             <Loader2 className="animate-spin mr-2" size={24} /> Loading...
           </div>
+        ) : !user ? (
+          <div className="p-12 text-center space-y-3">
+            <p className="text-muted-foreground">Sign in to view and manage your dynamic QR code history.</p>
+            <Link
+              to="/login"
+              className="inline-flex items-center px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+            >
+              Sign In
+            </Link>
+          </div>
         ) : error ? (
           <div className="p-8 text-center text-destructive">
             <p>{error}</p>
-            <p className="text-sm mt-2 text-muted-foreground">Ensure your Firebase configuration is correct in firebase.ts.</p>
+            <p className="text-sm mt-2 text-muted-foreground">Ensure your Supabase environment variables are configured correctly.</p>
           </div>
         ) : filteredHistory.length === 0 ? (
           <div className="p-12 text-center text-muted-foreground">
@@ -137,12 +168,12 @@ const History = () => {
                         </span>
                       </td>
                       <td className="px-6 py-4 font-mono text-xs">{item.short_id}</td>
-                      <td className="px-6 py-4 truncate max-w-[200px]" title={item.original_url || JSON.stringify(item.data)}>
-                        {item.original_url || 'Data Payload'}
+                      <td className="px-6 py-4 truncate max-w-[200px]" title={item.original_url || item.data?.raw || ''}>
+                        {item.original_url || item.data?.raw || 'Data Payload'}
                       </td>
                       <td className="px-6 py-4">
                         <span className="inline-flex items-center px-2 py-1 rounded-full bg-primary/10 text-primary text-xs font-medium">
-                          {item.scans} scans
+                          {item.scans || 0} scans
                         </span>
                       </td>
                       <td className="px-6 py-4 text-muted-foreground whitespace-nowrap">
@@ -151,20 +182,39 @@ const History = () => {
                       <td className="px-6 py-4 text-right">
                         <div className="flex justify-end gap-2 items-center">
                           <a 
-                            href={`${window.location.origin}/${item.short_id}`}
+                            href={`${window.location.origin}${window.location.pathname}#/${item.short_id}`}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             onClick={(e) => e.stopPropagation()}
                             className="p-2 text-muted-foreground hover:text-primary transition-colors inline-block"
+                            title="Open Dynamic Link"
                           >
                             <ExternalLink size={18} />
                           </a>
-                          <button 
-                            onClick={(e) => handleDelete(e, item.short_id)}
-                            className="p-2 text-muted-foreground hover:text-destructive transition-colors"
-                          >
-                            <Trash2 size={18} />
-                          </button>
+                          {confirmDeleteId === item.short_id ? (
+                            <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                onClick={(e) => handleDelete(e, item.short_id)}
+                                className="px-2 py-1 text-xs font-medium bg-destructive text-destructive-foreground rounded hover:bg-destructive/90"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(null); }}
+                                className="px-2 py-1 text-xs font-medium border rounded hover:bg-muted"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button 
+                              onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(item.short_id); }}
+                              className="p-2 text-muted-foreground hover:text-destructive transition-colors"
+                              title="Delete QR Code"
+                            >
+                              <Trash2 size={18} />
+                            </button>
+                          )}
                           <div className="p-2 text-muted-foreground">
                             {expandedId === item.short_id ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
                           </div>
@@ -189,7 +239,9 @@ const History = () => {
                                       <li key={i} className="flex justify-between items-start text-xs">
                                         <div>
                                           <span className="font-medium">{a.os}</span> / {a.browser}
-                                          <div className="text-muted-foreground text-[10px] mt-0.5 font-mono">{a.ip}</div>
+                                          <div className="text-muted-foreground text-[10px] mt-0.5 capitalize">
+                                            {a.device || 'desktop'}{a.ip ? ` • ${a.ip}` : ''}
+                                          </div>
                                         </div>
                                         <span className="text-muted-foreground whitespace-nowrap ml-2">
                                           {new Date(a.timestamp).toLocaleString()}
@@ -203,7 +255,7 @@ const History = () => {
                                   <div className="grid grid-cols-2 gap-2 text-xs">
                                     <div className="bg-background border p-3 rounded-lg">
                                       <div className="text-muted-foreground mb-1">Total Scans</div>
-                                      <div className="text-xl font-bold">{item.scans}</div>
+                                      <div className="text-xl font-bold">{item.scans || 0}</div>
                                     </div>
                                     <div className="bg-background border p-3 rounded-lg">
                                       <div className="text-muted-foreground mb-1">Last Scanned</div>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { useAuth } from '../contexts/AuthProvider';
+import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../supabase';
-import { Loader2, QrCode, MousePointerClick, Database, LogOut, Edit2, BarChart2, Trash2, X, Lock, Eye, Smartphone } from 'lucide-react';
+import { Loader2, QrCode, MousePointerClick, Database, LogOut, Edit2, BarChart2, Trash2, X, Lock, Eye, Smartphone, ExternalLink, AlertCircle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
 interface ScanAnalytics {
@@ -12,53 +12,93 @@ interface ScanAnalytics {
 }
 
 interface QRCodeData {
-  id: string;
   short_id: string;
   type: string;
   original_url: string | null;
+  data?: { raw?: string } | null;
   scans: number;
   analytics?: ScanAnalytics[];
   password?: string | null;
   expires_at?: string | null;
   max_scans?: number | null;
   is_locked?: boolean;
-  created_at: any;
+  created_at: string;
 }
+
+const toLocalDateTimeInput = (isoString: string): string => {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+};
+
+const getQrStatus = (qr: QRCodeData): 'paused' | 'expired' | 'limit' | 'active' => {
+  if (qr.is_locked) return 'paused';
+  if (qr.expires_at && new Date() > new Date(qr.expires_at)) return 'expired';
+  if (qr.max_scans && (qr.scans || 0) >= qr.max_scans) return 'limit';
+  return 'active';
+};
 
 const Dashboard = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [qrcodes, setQrcodes] = useState<QRCodeData[]>([]);
   const [loading, setLoading] = useState(true);
+  const [actionError, setActionError] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Modals state
   const [editingQr, setEditingQr] = useState<QRCodeData | null>(null);
   const [analyticsQr, setAnalyticsQr] = useState<QRCodeData | null>(null);
-  
+
   // Edit Form state
-  const [editUrl, setEditUrl] = useState('');
+  const [editDestination, setEditDestination] = useState('');
   const [editPassword, setEditPassword] = useState('');
   const [editExpiresAt, setEditExpiresAt] = useState('');
   const [editMaxScans, setEditMaxScans] = useState('');
   const [editIsLocked, setEditIsLocked] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const fetchQRCodes = async () => {
-    if (!user) return;
-    try {
-      const { data, error } = await supabase.from('qrcodes').select('*').eq('user_id', user.id).order('created_at', { ascending: false });
-      if (error) throw error;
-      setQrcodes(data as QRCodeData[]);
-    } catch (error) {
-      console.error("Error fetching QR codes", error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
-    fetchQRCodes();
+    let active = true;
+
+    const loadQRCodes = async () => {
+      if (!user) {
+        if (active) setLoading(false);
+        return;
+      }
+      try {
+        const { data, error } = await supabase
+          .from('qrcodes')
+          .select('*')
+          .eq('user_id', user.id)
+          .order('created_at', { ascending: false });
+        if (error) throw error;
+        if (active) setQrcodes((data || []) as QRCodeData[]);
+      } catch (error) {
+        console.error('Error fetching QR codes', error);
+        if (active) setActionError('Failed to load your QR codes.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    loadQRCodes();
+    return () => {
+      active = false;
+    };
   }, [user]);
+
+  const reloadQRCodes = async () => {
+    if (!user) return;
+    const { data, error } = await supabase
+      .from('qrcodes')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    setQrcodes((data || []) as QRCodeData[]);
+  };
 
   const handleSignOut = async () => {
     await supabase.auth.signOut();
@@ -66,10 +106,11 @@ const Dashboard = () => {
   };
 
   const openEditModal = (qr: QRCodeData) => {
+    setActionError('');
     setEditingQr(qr);
-    setEditUrl(qr.original_url || '');
+    setEditDestination(qr.type === 'URL' ? (qr.original_url || '') : (qr.data?.raw || ''));
     setEditPassword(qr.password || '');
-    setEditExpiresAt(qr.expires_at ? qr.expires_at.substring(0, 16) : '');
+    setEditExpiresAt(qr.expires_at ? toLocalDateTimeInput(qr.expires_at) : '');
     setEditMaxScans(qr.max_scans ? qr.max_scans.toString() : '');
     setEditIsLocked(!!qr.is_locked);
   };
@@ -77,35 +118,60 @@ const Dashboard = () => {
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingQr) return;
+
+    let parsedMaxScans: number | null = null;
+    if (editMaxScans.trim()) {
+      const parsed = parseInt(editMaxScans, 10);
+      if (Number.isNaN(parsed) || parsed < 1) {
+        setActionError('Max scans limit must be a positive number.');
+        return;
+      }
+      parsedMaxScans = parsed;
+    }
+
     setSaving(true);
+    setActionError('');
     try {
-      const { error } = await supabase.from('qrcodes').update({
-        original_url: editUrl.trim() || null,
+      const updates: Record<string, unknown> = {
         password: editPassword.trim() || null,
         expires_at: editExpiresAt ? new Date(editExpiresAt).toISOString() : null,
-        max_scans: editMaxScans ? parseInt(editMaxScans, 10) : null,
-        is_locked: editIsLocked
-      }).eq('short_id', editingQr.short_id);
-      
+        max_scans: parsedMaxScans,
+        is_locked: editIsLocked,
+      };
+
+      if (editingQr.type === 'URL') {
+        updates.original_url = editDestination.trim() || null;
+      } else {
+        updates.data = { ...(editingQr.data || {}), raw: editDestination };
+      }
+
+      const { error } = await supabase
+        .from('qrcodes')
+        .update(updates)
+        .eq('short_id', editingQr.short_id);
+
       if (error) throw error;
-      
+
       setEditingQr(null);
-      await fetchQRCodes();
+      await reloadQRCodes();
     } catch (err) {
       console.error('Failed to update QR Code', err);
+      setActionError('Failed to update QR code changes.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this QR Code?')) return;
+    setActionError('');
     try {
       const { error } = await supabase.from('qrcodes').delete().eq('short_id', id);
       if (error) throw error;
-      setQrcodes(prev => prev.filter(q => q.short_id !== id));
+      setQrcodes((prev) => prev.filter((q) => q.short_id !== id));
+      setConfirmDeleteId(null);
     } catch (err) {
       console.error('Failed to delete QR Code', err);
+      setActionError('Failed to delete QR code.');
     }
   };
 
@@ -118,6 +184,7 @@ const Dashboard = () => {
   }
 
   const totalScans = qrcodes.reduce((sum, qr) => sum + (qr.scans || 0), 0);
+  const activeCount = qrcodes.filter((q) => getQrStatus(q) === 'active').length;
 
   return (
     <div className="space-y-8">
@@ -133,6 +200,13 @@ const Dashboard = () => {
           <LogOut size={16} /> Sign Out
         </button>
       </div>
+
+      {actionError && (
+        <div className="flex items-center gap-2 p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-sm text-destructive">
+          <AlertCircle size={16} className="flex-shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
@@ -159,7 +233,7 @@ const Dashboard = () => {
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Active Dynamic QRs</p>
-            <h2 className="text-3xl font-bold mt-1">{qrcodes.filter(q => !q.is_locked).length}</h2>
+            <h2 className="text-3xl font-bold mt-1">{activeCount}</h2>
           </div>
         </div>
       </div>
@@ -170,7 +244,7 @@ const Dashboard = () => {
         </div>
         {qrcodes.length === 0 ? (
           <div className="p-8 text-center text-muted-foreground">
-            You haven't created any dynamic QR codes yet.
+            You haven&apos;t created any dynamic QR codes yet.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -185,53 +259,93 @@ const Dashboard = () => {
                 </tr>
               </thead>
               <tbody className="divide-y text-sm">
-                {qrcodes.map(qr => (
-                  <tr key={qr.short_id} className="hover:bg-muted/30 transition-colors">
-                    <td className="px-6 py-4">
-                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary">
-                        {qr.type}
-                      </span>
-                    </td>
-                    <td className="px-6 py-4 max-w-[200px] truncate">
-                      {qr.original_url || 'Data Payload'}
-                    </td>
-                    <td className="px-6 py-4">
-                      {qr.is_locked ? (
-                        <span className="inline-flex items-center gap-1 text-xs text-amber-600 bg-amber-500/10 px-2 py-0.5 rounded-full font-medium">
-                          <Lock size={12} /> Paused
+                {qrcodes.map((qr) => {
+                  const status = getQrStatus(qr);
+                  const shortUrl = `${window.location.origin}${window.location.pathname}#/${qr.short_id}`;
+                  return (
+                    <tr key={qr.short_id} className="hover:bg-muted/30 transition-colors">
+                      <td className="px-6 py-4">
+                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary">
+                          {qr.type}
                         </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-xs text-green-600 bg-green-500/10 px-2 py-0.5 rounded-full font-medium">
-                          Active
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-6 py-4 font-medium">{qr.scans || 0}</td>
-                    <td className="px-6 py-4 text-right space-x-2">
-                      <button 
-                        onClick={() => openEditModal(qr)}
-                        className="p-2 hover:bg-muted rounded-lg text-muted-foreground hover:text-foreground transition-colors"
-                        title="Edit QR Settings"
-                      >
-                        <Edit2 size={16} />
-                      </button>
-                      <button 
-                        onClick={() => setAnalyticsQr(qr)}
-                        className="p-2 hover:bg-muted rounded-lg text-muted-foreground hover:text-primary transition-colors"
-                        title="View Analytics"
-                      >
-                        <BarChart2 size={16} />
-                      </button>
-                      <button 
-                        onClick={() => handleDelete(qr.short_id)}
-                        className="p-2 hover:bg-destructive/10 rounded-lg text-muted-foreground hover:text-destructive transition-colors"
-                        title="Delete QR Code"
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="px-6 py-4 max-w-[200px] truncate" title={qr.original_url || qr.data?.raw || ''}>
+                        {qr.original_url || qr.data?.raw || 'Data Payload'}
+                      </td>
+                      <td className="px-6 py-4">
+                        {status === 'paused' ? (
+                          <span className="inline-flex items-center gap-1 text-xs text-amber-600 bg-amber-500/10 px-2 py-0.5 rounded-full font-medium">
+                            <Lock size={12} /> Paused
+                          </span>
+                        ) : status === 'expired' ? (
+                          <span className="inline-flex items-center gap-1 text-xs text-destructive bg-destructive/10 px-2 py-0.5 rounded-full font-medium">
+                            Expired
+                          </span>
+                        ) : status === 'limit' ? (
+                          <span className="inline-flex items-center gap-1 text-xs text-amber-600 bg-amber-500/10 px-2 py-0.5 rounded-full font-medium">
+                            Limit Reached
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-xs text-green-600 bg-green-500/10 px-2 py-0.5 rounded-full font-medium">
+                            Active
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-6 py-4 font-medium">{qr.scans || 0}</td>
+                      <td className="px-6 py-4 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <a
+                            href={shortUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="p-2 hover:bg-muted rounded-lg text-muted-foreground hover:text-primary transition-colors"
+                            title="Open Dynamic Link"
+                          >
+                            <ExternalLink size={16} />
+                          </a>
+                          <button 
+                            onClick={() => openEditModal(qr)}
+                            className="p-2 hover:bg-muted rounded-lg text-muted-foreground hover:text-foreground transition-colors"
+                            title="Edit QR Settings"
+                          >
+                            <Edit2 size={16} />
+                          </button>
+                          <button 
+                            onClick={() => setAnalyticsQr(qr)}
+                            className="p-2 hover:bg-muted rounded-lg text-muted-foreground hover:text-primary transition-colors"
+                            title="View Analytics"
+                          >
+                            <BarChart2 size={16} />
+                          </button>
+                          {confirmDeleteId === qr.short_id ? (
+                            <div className="inline-flex items-center gap-1 ml-1">
+                              <button
+                                onClick={() => handleDelete(qr.short_id)}
+                                className="px-2 py-1 text-xs font-medium bg-destructive text-destructive-foreground rounded hover:bg-destructive/90"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1 text-xs font-medium border rounded hover:bg-muted"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button 
+                              onClick={() => setConfirmDeleteId(qr.short_id)}
+                              className="p-2 hover:bg-destructive/10 rounded-lg text-muted-foreground hover:text-destructive transition-colors"
+                              title="Delete QR Code"
+                            >
+                              <Trash2 size={16} />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -251,14 +365,26 @@ const Dashboard = () => {
             
             <form onSubmit={handleSaveEdit} className="space-y-4">
               <div>
-                <label className="block text-sm font-medium mb-1">Destination URL</label>
-                <input
-                  type="text"
-                  value={editUrl}
-                  onChange={(e) => setEditUrl(e.target.value)}
-                  className="w-full p-3 rounded-lg border bg-background text-sm"
-                  placeholder="https://..."
-                />
+                <label className="block text-sm font-medium mb-1">
+                  {editingQr.type === 'URL' ? 'Destination URL' : 'Content Payload'}
+                </label>
+                {editingQr.type === 'URL' ? (
+                  <input
+                    type="text"
+                    value={editDestination}
+                    onChange={(e) => setEditDestination(e.target.value)}
+                    className="w-full p-3 rounded-lg border bg-background text-sm"
+                    placeholder="https://..."
+                  />
+                ) : (
+                  <textarea
+                    rows={3}
+                    value={editDestination}
+                    onChange={(e) => setEditDestination(e.target.value)}
+                    className="w-full p-3 rounded-lg border bg-background text-sm font-mono"
+                    placeholder="Payload data..."
+                  />
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-4">
@@ -276,6 +402,7 @@ const Dashboard = () => {
                   <label className="block text-sm font-medium mb-1">Max Scans Limit</label>
                   <input
                     type="number"
+                    min="1"
                     value={editMaxScans}
                     onChange={(e) => setEditMaxScans(e.target.value)}
                     className="w-full p-3 rounded-lg border bg-background text-sm"
@@ -285,7 +412,7 @@ const Dashboard = () => {
               </div>
 
               <div>
-                <label className="block text-sm font-medium mb-1">Expiration Date & Time</label>
+                <label className="block text-sm font-medium mb-1">Expiration Date &amp; Time</label>
                 <input
                   type="datetime-local"
                   value={editExpiresAt}

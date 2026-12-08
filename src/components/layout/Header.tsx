@@ -1,45 +1,52 @@
 import { useState, useEffect } from 'react';
 import { QrCode, History, Settings, ScanLine, Moon, Sun, LayoutDashboard, User as UserIcon, Radar, Menu, X } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
-import { useAuth } from '../../contexts/AuthProvider';
+import { useAuth } from '../../contexts/AuthContext';
+
+const getInitialDarkMode = () => {
+  if (typeof window === 'undefined') return false;
+  const savedTheme = localStorage.getItem('theme');
+  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  return savedTheme === 'dark' || (!savedTheme && prefersDark);
+};
 
 const Header = () => {
   const location = useLocation();
-  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(getInitialDarkMode);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const { user } = useAuth();
 
   useEffect(() => {
-    // Check local storage or system preference on mount
-    const savedTheme = localStorage.getItem('theme');
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    
-    if (savedTheme === 'dark' || (!savedTheme && prefersDark)) {
-      setIsDarkMode(true);
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
+    document.documentElement.classList.toggle('dark', isDarkMode);
+  }, [isDarkMode]);
+
+  useEffect(() => {
+    const syncTheme = () => {
+      setIsDarkMode(getInitialDarkMode());
+    };
+    window.addEventListener('theme-change', syncTheme);
+    window.addEventListener('storage', syncTheme);
+    return () => {
+      window.removeEventListener('theme-change', syncTheme);
+      window.removeEventListener('storage', syncTheme);
+    };
   }, []);
 
   const toggleTheme = () => {
-    setIsDarkMode(!isDarkMode);
-    if (!isDarkMode) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
+    const nextDark = !isDarkMode;
+    setIsDarkMode(nextDark);
+    document.documentElement.classList.toggle('dark', nextDark);
+    localStorage.setItem('theme', nextDark ? 'dark' : 'light');
+    window.dispatchEvent(new Event('theme-change'));
   };
 
   return (
     <header className="border-b bg-card sticky top-0 z-50">
       <div className="container mx-auto px-4 h-16 flex items-center justify-between">
-        <div className="flex items-center space-x-2 text-primary">
+        <Link to="/" className="flex items-center space-x-2 text-primary hover:opacity-90 transition-opacity">
           <QrCode size={28} />
           <span className="text-xl font-bold tracking-tight">NexQR</span>
-        </div>
+        </Link>
         
         <nav className="hidden md:flex space-x-6">
           <Link 
@@ -84,6 +91,7 @@ const Header = () => {
             to="/settings"
             className="p-2 hover:bg-secondary rounded-full transition-colors text-muted-foreground"
             title="Settings"
+            aria-label="Settings"
           >
             <Settings size={20} />
           </Link>
@@ -109,6 +117,7 @@ const Header = () => {
           <button
             className="md:hidden p-2 text-muted-foreground hover:bg-secondary rounded-full"
             onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
+            aria-label="Toggle Navigation Menu"
           >
             {isMobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
           </button>

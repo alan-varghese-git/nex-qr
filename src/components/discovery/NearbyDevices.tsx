@@ -1,9 +1,9 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Radar, Smartphone, Send, X, Wifi, ShieldAlert, Loader2, Paperclip, FileDown } from 'lucide-react';
-import { supabase } from '../../supabase';
+import { Radar, Smartphone, Send, X, Wifi, ShieldAlert, Loader2, Paperclip, FileDown, Check, AlertCircle } from 'lucide-react';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { isSupabaseConfigured, supabase } from '../../supabase';
 import { nanoid } from 'nanoid';
 
-// Fun random name generator
 const ADJECTIVES = ['Neon', 'Happy', 'Clever', 'Brave', 'Swift', 'Silent', 'Cosmic', 'Turbo', 'Crypto', 'Laser'];
 const NOUNS = ['Falcon', 'Tiger', 'Ninja', 'Robot', 'Dragon', 'Phoenix', 'Panther', 'Wizard', 'Ghost', 'Rider'];
 const COLORS = ['#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#d946ef', '#f43f5e'];
@@ -12,6 +12,23 @@ const generateDeviceName = () => {
   return `${ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)]} ${NOUNS[Math.floor(Math.random() * NOUNS.length)]}`;
 };
 const generateColor = () => COLORS[Math.floor(Math.random() * COLORS.length)];
+
+const formatFileSize = (bytes?: number | null): string => {
+  if (!bytes || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+};
+
+const isSafeHttpUrl = (url?: string): boolean => {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+};
 
 interface Device {
   id: string;
@@ -36,33 +53,47 @@ const NearbyDevices = () => {
   const [isOptedIn, setIsOptedIn] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
-  
+
   // Send state
   const [message, setMessage] = useState('');
   const [uploadingFile, setUploadingFile] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadError, setUploadError] = useState('');
   const [attachedFileUrl, setAttachedFileUrl] = useState<string | null>(null);
   const [attachedFileName, setAttachedFileName] = useState<string | null>(null);
   const [attachedFileSize, setAttachedFileSize] = useState<number | null>(null);
 
   const [receivedData, setReceivedData] = useState<SharedData | null>(null);
-  
+  const [copiedText, setCopiedText] = useState(false);
+
   // Self identity
-  const [self] = useState<Device>({
+  const [self] = useState<Device>(() => ({
     id: nanoid(),
     name: generateDeviceName(),
     color: generateColor(),
-    isSelf: true
-  });
-  
-  const channelRef = useRef<any>(null);
+    isSelf: true,
+  }));
+
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
 
   useEffect(() => {
-    // Fetch public IP to use as a "room" identifier for local network
+    return () => {
+      if (uploadXhrRef.current) uploadXhrRef.current.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      return;
+    }
+
+    let active = true;
     const fetchIp = async () => {
       try {
         const response = await fetch('https://api64.ipify.org?format=json');
         const data = await response.json();
+        if (!active) return;
         if (data.ip) {
           setPublicIp(data.ip);
         } else {
@@ -70,20 +101,23 @@ const NearbyDevices = () => {
         }
       } catch (error) {
         console.error('Failed to fetch IP', error);
-        setIpError('Failed to connect to discovery service. Please check your connection.');
+        if (active) {
+          setIpError('Failed to connect to discovery service. Please check your connection.');
+        }
       }
     };
-    
+
     fetchIp();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
-    if (!publicIp || !isOptedIn) return;
+    if (!publicIp || !isOptedIn || !isSupabaseConfigured) return;
 
-    // Room ID is based on IP but hashed/sanitized slightly to prevent raw IP logging in channel names if desired
-    // Actually, just a simple prefix is fine, Supabase handles channel names securely.
-    const roomId = `local-network-${publicIp.replace(/\./g, '-')}`;
-    
+    const roomId = `local-network-${publicIp.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+
     const channel = supabase.channel(roomId, {
       config: {
         presence: {
@@ -96,35 +130,34 @@ const NearbyDevices = () => {
       .on('presence', { event: 'sync' }, () => {
         const state = channel.presenceState();
         const onlineDevices: Device[] = [];
-        
+
         for (const key in state) {
-          // Presence state arrays contain objects pushed by each client
-          const presences = state[key] as any[];
+          const presences = state[key] as Array<{ name?: string; color?: string }>;
           if (presences.length > 0) {
             const presence = presences[0];
             onlineDevices.push({
               id: key,
-              name: presence.name,
-              color: presence.color,
-              isSelf: key === self.id
+              name: presence.name || 'Unknown Device',
+              color: presence.color || '#3b82f6',
+              isSelf: key === self.id,
             });
           }
         }
-        
+
         setDevices(onlineDevices);
       })
       .on('broadcast', { event: 'share_data' }, (payload) => {
         const data = payload.payload;
-        // Check if this message was meant for us
-        if (data.targetId === self.id) {
+        if (data?.targetId === self.id) {
+          setCopiedText(false);
           setReceivedData({
-            fromName: data.fromName,
-            fromColor: data.fromColor,
-            text: data.text,
+            fromName: data.fromName || 'Nearby Device',
+            fromColor: data.fromColor || '#3b82f6',
+            text: data.text || '',
             timestamp: Date.now(),
-            fileUrl: data.fileUrl,
+            fileUrl: isSafeHttpUrl(data.fileUrl) ? data.fileUrl : undefined,
             fileName: data.fileName,
-            fileSize: data.fileSize
+            fileSize: data.fileSize,
           });
         }
       })
@@ -137,83 +170,97 @@ const NearbyDevices = () => {
           });
         }
       });
-      
+
     channelRef.current = channel;
 
     return () => {
       supabase.removeChannel(channel);
+      channelRef.current = null;
+      setDevices([]);
     };
   }, [publicIp, isOptedIn, self]);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if(!file) return;
-    
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    setUploadError('');
     setUploadingFile(true);
     setUploadProgress(0);
-    
+
     try {
       const formData = new FormData();
       formData.append('file', file);
 
+      if (uploadXhrRef.current) uploadXhrRef.current.abort();
       const xhr = new XMLHttpRequest();
+      uploadXhrRef.current = xhr;
       xhr.open('POST', 'https://tmpfiles.org/api/v1/upload', true);
 
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable) {
-          const progress = (event.loaded / event.total) * 100;
-          setUploadProgress(progress);
+          setUploadProgress((event.loaded / event.total) * 100);
         }
       };
 
       xhr.onload = () => {
+        uploadXhrRef.current = null;
         setUploadingFile(false);
-        e.target.value = '';
+        input.value = '';
         if (xhr.status === 200) {
           try {
             const response = JSON.parse(xhr.responseText);
-            const rawUrl = response.data.url;
+            const rawUrl: string | undefined = response?.data?.url;
+            if (!rawUrl) throw new Error('Missing URL in upload response');
             const directUrl = rawUrl.replace('tmpfiles.org/', 'tmpfiles.org/dl/');
             setAttachedFileUrl(directUrl);
             setAttachedFileName(file.name);
             setAttachedFileSize(file.size);
-          } catch (err: any) {
-            alert("Failed to parse upload response.");
+          } catch (parseErr) {
+            console.error('Upload parse error:', parseErr);
+            setUploadError('Failed to parse upload response.');
           }
         } else {
-          alert("Upload failed with status: " + xhr.status);
+          setUploadError(`Upload failed with status: ${xhr.status}`);
         }
       };
 
       xhr.onerror = () => {
+        uploadXhrRef.current = null;
         setUploadingFile(false);
-        e.target.value = '';
-        alert("Upload failed. Please check your connection.");
+        input.value = '';
+        setUploadError('Upload failed. Please check your connection.');
       };
 
       xhr.send(formData);
-
-    } catch (err: any) {
-      console.error("Upload setup error:", err);
-      alert("Upload setup failed: " + err.message);
+    } catch (err: unknown) {
+      console.error('Upload setup error:', err);
+      setUploadError(`Upload setup failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
       setUploadingFile(false);
-      e.target.value = '';
+      input.value = '';
     }
   };
 
   const closeModal = () => {
+    if (uploadXhrRef.current) {
+      uploadXhrRef.current.abort();
+      uploadXhrRef.current = null;
+    }
     setSelectedDevice(null);
     setMessage('');
+    setUploadError('');
     setAttachedFileUrl(null);
     setAttachedFileName(null);
     setAttachedFileSize(null);
     setUploadingFile(false);
+    setUploadProgress(0);
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDevice || (!message.trim() && !attachedFileUrl) || !channelRef.current) return;
-    
+
     await channelRef.current.send({
       type: 'broadcast',
       event: 'share_data',
@@ -224,22 +271,36 @@ const NearbyDevices = () => {
         text: message,
         fileUrl: attachedFileUrl,
         fileName: attachedFileName,
-        fileSize: attachedFileSize
-      }
+        fileSize: attachedFileSize,
+      },
     });
-    
+
     closeModal();
-    // Optionally show a "Sent" toast here
   };
 
-  const handleCopyText = () => {
-    if (receivedData?.text) {
-      navigator.clipboard.writeText(receivedData.text);
-      setReceivedData(null);
+  const handleCopyText = async () => {
+    if (!receivedData?.text) return;
+    try {
+      await navigator.clipboard.writeText(receivedData.text);
+      setCopiedText(true);
+      window.setTimeout(() => setCopiedText(false), 2000);
+    } catch (err) {
+      console.error('Clipboard copy failed:', err);
     }
   };
 
-  // UI States
+  if (!isSupabaseConfigured) {
+    return (
+      <div className="flex flex-col items-center justify-center py-20 text-center max-w-md mx-auto">
+        <ShieldAlert className="w-16 h-16 text-amber-500 mb-4" />
+        <h2 className="text-xl font-bold mb-2">Realtime Service Not Configured</h2>
+        <p className="text-muted-foreground">
+          Local Network Discovery requires Supabase Realtime. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable it.
+        </p>
+      </div>
+    );
+  }
+
   if (ipError) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
@@ -287,7 +348,7 @@ const NearbyDevices = () => {
     );
   }
 
-  const otherDevices = devices.filter(d => !d.isSelf);
+  const otherDevices = devices.filter((d) => !d.isSelf);
 
   return (
     <div className="max-w-4xl mx-auto space-y-8 relative">
@@ -304,9 +365,17 @@ const NearbyDevices = () => {
             <h3 className="text-lg font-bold">{self.name}</h3>
           </div>
         </div>
-        <div className="flex items-center gap-2 bg-muted/50 px-4 py-2 rounded-full border">
-          <Wifi className="w-4 h-4 text-primary" />
-          <span className="text-sm font-medium">{publicIp}</span>
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 bg-muted/50 px-4 py-2 rounded-full border">
+            <Wifi className="w-4 h-4 text-primary" />
+            <span className="text-sm font-medium">{publicIp}</span>
+          </div>
+          <button
+            onClick={() => setIsOptedIn(false)}
+            className="px-3 py-2 text-xs font-medium text-muted-foreground hover:text-destructive border rounded-full hover:border-destructive/30 transition-colors"
+          >
+            Leave
+          </button>
         </div>
       </div>
 
@@ -354,7 +423,7 @@ const NearbyDevices = () => {
       {/* Send Modal */}
       {selectedDevice && (
         <div className="fixed inset-0 bg-background/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-card border shadow-2xl rounded-2xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+          <div className="bg-card border shadow-2xl rounded-2xl w-full max-w-md overflow-hidden">
             <div className="p-4 border-b flex items-center justify-between bg-muted/20">
               <div className="flex items-center gap-3">
                 <div className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shadow-sm" style={{ backgroundColor: selectedDevice.color }}>
@@ -383,10 +452,10 @@ const NearbyDevices = () => {
                     <Paperclip className="w-5 h-5 text-primary flex-shrink-0" />
                     <div className="truncate">
                       <p className="text-sm font-medium truncate">{attachedFileName}</p>
-                      <p className="text-xs text-muted-foreground">{(attachedFileSize! / 1024 / 1024).toFixed(2)} MB</p>
+                      <p className="text-xs text-muted-foreground">{formatFileSize(attachedFileSize)}</p>
                     </div>
                   </div>
-                  <button type="button" onClick={() => {setAttachedFileUrl(null); setAttachedFileName(null); setAttachedFileSize(null);}} className="p-1.5 hover:bg-background rounded-full transition-colors">
+                  <button type="button" onClick={() => { setAttachedFileUrl(null); setAttachedFileName(null); setAttachedFileSize(null); }} className="p-1.5 hover:bg-background rounded-full transition-colors">
                     <X className="w-4 h-4 text-muted-foreground" />
                   </button>
                 </div>
@@ -409,6 +478,13 @@ const NearbyDevices = () => {
                 </div>
               )}
 
+              {uploadError && (
+                <div className="flex items-center gap-2 p-2.5 rounded-lg bg-destructive/10 border border-destructive/20 text-xs text-destructive">
+                  <AlertCircle size={14} className="flex-shrink-0" />
+                  <span>{uploadError}</span>
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={closeModal} className="px-4 py-2 text-sm font-medium text-muted-foreground hover:bg-muted rounded-lg transition-colors">
                   Cancel
@@ -422,10 +498,10 @@ const NearbyDevices = () => {
         </div>
       )}
 
-      {/* Receive Modal / Toast */}
+      {/* Receive Modal */}
       {receivedData && (
         <div className="fixed inset-0 bg-background/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-card border shadow-2xl rounded-2xl w-full max-w-md overflow-hidden animate-in slide-in-from-bottom-10 fade-in duration-300">
+          <div className="bg-card border shadow-2xl rounded-2xl w-full max-w-md overflow-hidden">
             <div className="p-6 text-center space-y-4 relative">
               <button onClick={() => setReceivedData(null)} className="absolute top-4 right-4 p-1 hover:bg-muted rounded-full transition-colors">
                 <X className="w-5 h-5 text-muted-foreground" />
@@ -453,8 +529,8 @@ const NearbyDevices = () => {
                       <Paperclip className="w-5 h-5 text-primary" />
                     </div>
                     <div className="truncate">
-                      <p className="text-sm font-bold text-foreground truncate">{receivedData.fileName}</p>
-                      <p className="text-xs text-muted-foreground">{(receivedData.fileSize! / 1024 / 1024).toFixed(2)} MB • Expires in 60m</p>
+                      <p className="text-sm font-bold text-foreground truncate">{receivedData.fileName || 'Shared File'}</p>
+                      <p className="text-xs text-muted-foreground">{formatFileSize(receivedData.fileSize)} • Expires in 60m</p>
                     </div>
                   </div>
                   <FileDown className="w-5 h-5 text-primary flex-shrink-0 ml-2" />
@@ -466,8 +542,9 @@ const NearbyDevices = () => {
                   Dismiss
                 </button>
                 {receivedData.text && (
-                  <button onClick={handleCopyText} className="flex-1 px-4 py-3 bg-primary text-primary-foreground font-semibold rounded-xl hover:bg-primary/90 transition-colors shadow-md">
-                    Copy Text
+                  <button onClick={handleCopyText} className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-primary text-primary-foreground font-semibold rounded-xl hover:bg-primary/90 transition-colors shadow-md">
+                    {copiedText && <Check size={16} />}
+                    {copiedText ? 'Copied!' : 'Copy Text'}
                   </button>
                 )}
               </div>

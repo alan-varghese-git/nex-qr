@@ -1,40 +1,70 @@
-import { useState, useEffect } from 'react';
-import { useAuth } from '../contexts/AuthProvider';
+import { useState, useEffect, useRef } from 'react';
+import { useAuth } from '../contexts/AuthContext';
 import { Moon, Sun, Monitor, Download, Trash2, Shield, Info, Check, Save } from 'lucide-react';
+
+const readStoredBool = (key: string, fallback: boolean): boolean => {
+  try {
+    const value = localStorage.getItem(key);
+    return value !== null ? Boolean(JSON.parse(value)) : fallback;
+  } catch {
+    return fallback;
+  }
+};
 
 const Settings = () => {
   const { user } = useAuth();
   
   // Theme state
-  const [theme, setTheme] = useState(localStorage.getItem('theme') || 'system');
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'system');
   
-  // QR Defaults
-  const [defaultFgColor, setDefaultFgColor] = useState('#000000');
-  const [defaultBgColor, setDefaultBgColor] = useState('#ffffff');
-  const [defaultFormat, setDefaultFormat] = useState('png');
+  // QR Defaults (loaded from localStorage)
+  const [defaultFgColor, setDefaultFgColor] = useState(() => localStorage.getItem('defaultFgColor') || '#000000');
+  const [defaultBgColor, setDefaultBgColor] = useState(() => localStorage.getItem('defaultBgColor') || '#ffffff');
+  const [defaultFormat, setDefaultFormat] = useState(() => localStorage.getItem('defaultFormat') || 'png');
   
-  // Scanner preferences
-  const [autoOpenLinks, setAutoOpenLinks] = useState(true);
-  const [playScanSound, setPlayScanSound] = useState(true);
+  // Scanner preferences (loaded from localStorage)
+  const [autoOpenLinks, setAutoOpenLinks] = useState(() => readStoredBool('autoOpenLinks', true));
+  const [playScanSound, setPlayScanSound] = useState(() => readStoredBool('playScanSound', true));
 
-  // Notice state
+  // Notice & confirm state
   const [savedNotice, setSavedNotice] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearedNotice, setClearedNotice] = useState(false);
+  const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    // Apply theme
-    if (theme === 'dark') {
+    return () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const syncFromExternal = () => {
+      setTheme(localStorage.getItem('theme') || 'system');
+    };
+    window.addEventListener('theme-change', syncFromExternal);
+    window.addEventListener('storage', syncFromExternal);
+    return () => {
+      window.removeEventListener('theme-change', syncFromExternal);
+      window.removeEventListener('storage', syncFromExternal);
+    };
+  }, []);
+
+  const applyTheme = (nextTheme: string) => {
+    setTheme(nextTheme);
+    if (nextTheme === 'dark') {
       document.documentElement.classList.add('dark');
       localStorage.setItem('theme', 'dark');
-    } else if (theme === 'light') {
+    } else if (nextTheme === 'light') {
       document.documentElement.classList.remove('dark');
       localStorage.setItem('theme', 'light');
     } else {
       const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      if (prefersDark) document.documentElement.classList.add('dark');
-      else document.documentElement.classList.remove('dark');
+      document.documentElement.classList.toggle('dark', prefersDark);
       localStorage.removeItem('theme');
     }
-  }, [theme]);
+    window.dispatchEvent(new Event('theme-change'));
+  };
 
   const handleSave = () => {
     localStorage.setItem('defaultFgColor', defaultFgColor);
@@ -43,7 +73,8 @@ const Settings = () => {
     localStorage.setItem('autoOpenLinks', JSON.stringify(autoOpenLinks));
     localStorage.setItem('playScanSound', JSON.stringify(playScanSound));
     setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 3000);
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setSavedNotice(false), 3000);
   };
 
   const handleExportData = () => {
@@ -57,14 +88,17 @@ const Settings = () => {
     const a = document.createElement('a');
     a.href = url;
     a.download = 'nexqr-settings-export.json';
+    document.body.appendChild(a);
     a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const handleClearHistory = () => {
-    if (confirm('Clear local scan and generation history from this browser?')) {
-      localStorage.removeItem('qr_history');
-      alert('Local history cleared!');
-    }
+    localStorage.removeItem('qr_history');
+    setConfirmClear(false);
+    setClearedNotice(true);
+    window.setTimeout(() => setClearedNotice(false), 3000);
   };
 
   return (
@@ -91,19 +125,19 @@ const Settings = () => {
           </h2>
           <div className="grid grid-cols-3 gap-4">
             <button
-              onClick={() => setTheme('light')}
+              onClick={() => applyTheme('light')}
               className={`p-4 border rounded-xl flex flex-col items-center gap-2 font-medium text-sm transition-all ${theme === 'light' ? 'border-primary bg-primary/5 text-primary' : 'hover:bg-muted'}`}
             >
               <Sun size={24} /> Light Mode
             </button>
             <button
-              onClick={() => setTheme('dark')}
+              onClick={() => applyTheme('dark')}
               className={`p-4 border rounded-xl flex flex-col items-center gap-2 font-medium text-sm transition-all ${theme === 'dark' ? 'border-primary bg-primary/5 text-primary' : 'hover:bg-muted'}`}
             >
               <Moon size={24} /> Dark Mode
             </button>
             <button
-              onClick={() => setTheme('system')}
+              onClick={() => applyTheme('system')}
               className={`p-4 border rounded-xl flex flex-col items-center gap-2 font-medium text-sm transition-all ${theme === 'system' ? 'border-primary bg-primary/5 text-primary' : 'hover:bg-muted'}`}
             >
               <Monitor size={24} /> System Default
@@ -158,7 +192,7 @@ const Settings = () => {
             <label className="flex items-center justify-between p-3 border rounded-xl cursor-pointer hover:bg-muted/30">
               <div>
                 <p className="font-medium text-sm">Auto-open Scanned Links</p>
-                <p className="text-xs text-muted-foreground">Automatically open URLs when scanned by the camera</p>
+                <p className="text-xs text-muted-foreground">Automatically navigate to internal NexQR links when scanned</p>
               </div>
               <input
                 type="checkbox"
@@ -185,19 +219,42 @@ const Settings = () => {
         {/* Privacy & Data */}
         <div className="bg-card border rounded-2xl p-6 shadow-sm space-y-4">
           <h2 className="text-lg font-semibold">Privacy & Local Storage</h2>
-          <div className="flex flex-wrap gap-4">
+          <div className="flex flex-wrap items-center gap-4">
             <button
               onClick={handleExportData}
               className="flex items-center gap-2 border px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-muted transition-colors"
             >
               <Download size={16} /> Export My Settings Data
             </button>
-            <button
-              onClick={handleClearHistory}
-              className="flex items-center gap-2 border border-destructive/30 text-destructive px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-destructive/10 transition-colors"
-            >
-              <Trash2 size={16} /> Clear Local Browser History
-            </button>
+            {confirmClear ? (
+              <div className="flex items-center gap-2">
+                <span className="text-sm text-muted-foreground">Clear local history?</span>
+                <button
+                  onClick={handleClearHistory}
+                  className="px-3 py-2 rounded-xl text-sm font-medium bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors"
+                >
+                  Confirm
+                </button>
+                <button
+                  onClick={() => setConfirmClear(false)}
+                  className="px-3 py-2 rounded-xl text-sm font-medium border hover:bg-muted transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setConfirmClear(true)}
+                className="flex items-center gap-2 border border-destructive/30 text-destructive px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-destructive/10 transition-colors"
+              >
+                <Trash2 size={16} /> Clear Local Browser History
+              </button>
+            )}
+            {clearedNotice && (
+              <span className="text-sm text-green-600 font-medium flex items-center gap-1">
+                <Check size={16} /> Local history cleared!
+              </span>
+            )}
           </div>
         </div>
 
@@ -207,8 +264,8 @@ const Settings = () => {
             <Info className="text-primary" size={20} /> About NexQR
           </h2>
           <div className="text-sm text-muted-foreground space-y-1">
-            <p><span className="font-medium text-foreground">Version:</span> 2.0.0 (Serverless Release)</p>
-            <p><span className="font-medium text-foreground">Stack:</span> React, TypeScript, Vite, TailwindCSS, Firebase Firestore & Auth</p>
+            <p><span className="font-medium text-foreground">Version:</span> 2.0.0</p>
+            <p><span className="font-medium text-foreground">Stack:</span> React, TypeScript, Vite, TailwindCSS, Supabase</p>
             <p><span className="font-medium text-foreground">License:</span> MIT License</p>
           </div>
         </div>
