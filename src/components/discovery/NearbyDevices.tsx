@@ -142,11 +142,12 @@ const NearbyDevices = () => {
     isSelf: true,
   }));
 
-  const wsRef = useRef<WebSocket | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
   const supabaseChannelRef = useRef<RealtimeChannel | null>(null);
-  const transportRef = useRef<'ws' | 'supabase' | null>(null);
+  const transportRef = useRef<'http' | 'supabase' | null>(null);
   const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
+  const seenMessageIdsRef = useRef<Set<string>>(new Set());
 
   const activeRoomId =
     roomMode === 'code' && roomCode.length >= 4
@@ -242,26 +243,72 @@ const NearbyDevices = () => {
     return () => controller.abort();
   }, [resolveNetworkId]);
 
-  // Connect to built-in WebSocket server (with automatic reconnect + Supabase fallback for static hosts)
+  // Connect via built-in HTTP + SSE real-time API (works even behind proxies that block WebSockets),
+  // falling back to Supabase Realtime only on purely static hosts where /api/nearby/join does not exist.
   useEffect(() => {
     if (!isOptedIn || !activeRoomId) {
       return;
     }
 
     let cancelled = false;
-    let reconnectAttempt = 0;
-    let reconnectTimer: number | null = null;
-    let pingTimer: number | null = null;
-    let hasConnectedWsOnce = false;
+    let pollTimer: number | null = null;
+    let retryTimer: number | null = null;
+
+    const devicePayload = {
+      id: self.id,
+      name: self.name,
+      color: self.color,
+      deviceType: self.deviceType || 'desktop',
+    };
+
+    const applyDeviceList = (rawDevices: unknown) => {
+      if (!Array.isArray(rawDevices)) return;
+      const synced: Device[] = rawDevices
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          id: String(item.id || ''),
+          name: String(item.name || 'Nearby Device'),
+          color: String(item.color || '#3b82f6'),
+          deviceType: (item.deviceType as DeviceType) || 'desktop',
+          isSelf: item.id === self.id,
+        }))
+        .filter((d) => Boolean(d.id));
+      setDevices(synced);
+    };
+
+    const handleIncomingMessage = (msg: Record<string, unknown>) => {
+      const messageId = typeof msg.messageId === 'string' ? msg.messageId : '';
+      if (messageId) {
+        if (seenMessageIdsRef.current.has(messageId)) return;
+        seenMessageIdsRef.current.add(messageId);
+        if (seenMessageIdsRef.current.size > 200) {
+          const oldest = seenMessageIdsRef.current.values().next().value;
+          if (oldest) seenMessageIdsRef.current.delete(oldest);
+        }
+      }
+
+      setCopiedText(false);
+      setReceivedData({
+        fromName: String(msg.fromName || 'Nearby Device'),
+        fromColor: String(msg.fromColor || '#3b82f6'),
+        text: typeof msg.text === 'string' ? msg.text : '',
+        timestamp: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+        fileUrl: isSafeFileUrl(typeof msg.fileUrl === 'string' ? msg.fileUrl : undefined)
+          ? String(msg.fileUrl)
+          : undefined,
+        fileName: typeof msg.fileName === 'string' ? msg.fileName : undefined,
+        fileSize: typeof msg.fileSize === 'number' ? msg.fileSize : undefined,
+      });
+    };
 
     const clearTimers = () => {
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
       }
-      if (pingTimer !== null) {
-        window.clearInterval(pingTimer);
-        pingTimer = null;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
       }
     };
 
@@ -308,16 +355,7 @@ const NearbyDevices = () => {
         .on('broadcast', { event: 'share_data' }, (payload) => {
           const data = payload.payload;
           if (data?.targetId === self.id) {
-            setCopiedText(false);
-            setReceivedData({
-              fromName: data.fromName || 'Nearby Device',
-              fromColor: data.fromColor || '#3b82f6',
-              text: data.text || '',
-              timestamp: Date.now(),
-              fileUrl: isSafeFileUrl(data.fileUrl) ? data.fileUrl : undefined,
-              fileName: data.fileName,
-              fileSize: data.fileSize,
-            });
+            handleIncomingMessage(data);
           }
         })
         .subscribe(async (status) => {
@@ -339,155 +377,161 @@ const NearbyDevices = () => {
       supabaseChannelRef.current = channel;
     };
 
-    const connectWebSocket = () => {
-      if (cancelled) return;
-      clearTimers();
-
-      setConnectionState(hasConnectedWsOnce ? 'reconnecting' : 'connecting');
-      setConnectionError(null);
-
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws/nearby`;
-
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(wsUrl);
-      } catch {
-        connectSupabaseFallback();
-        return;
+    const startEventStream = () => {
+      if (cancelled || typeof EventSource === 'undefined') return;
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
       }
 
-      wsRef.current = ws;
-      transportRef.current = 'ws';
+      const params = new URLSearchParams({
+        roomId: activeRoomId,
+        deviceId: devicePayload.id,
+        name: devicePayload.name,
+        color: devicePayload.color,
+        deviceType: devicePayload.deviceType,
+      });
 
-      ws.onopen = () => {
-        if (cancelled) {
-          ws.close();
-          return;
+      const es = new EventSource(`/api/nearby/events?${params.toString()}`);
+      eventSourceRef.current = es;
+
+      es.addEventListener('presence', (event) => {
+        if (cancelled) return;
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as { devices?: unknown };
+          applyDeviceList(data.devices);
+          setConnectionState('connected');
+          setConnectionError(null);
+        } catch {
+          // ignore
         }
-        hasConnectedWsOnce = true;
-        reconnectAttempt = 0;
+      });
+
+      es.addEventListener('share', (event) => {
+        if (cancelled) return;
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as Record<string, unknown>;
+          handleIncomingMessage(data);
+        } catch {
+          // ignore
+        }
+      });
+    };
+
+    const pollServer = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch('/api/nearby/poll', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({ roomId: activeRoomId, device: devicePayload }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { devices?: unknown; messages?: Record<string, unknown>[] };
+        applyDeviceList(data.devices);
         setConnectionState('connected');
         setConnectionError(null);
 
-        ws.send(
-          JSON.stringify({
-            type: 'join',
-            roomId: activeRoomId,
-            device: {
-              id: self.id,
-              name: self.name,
-              color: self.color,
-              deviceType: self.deviceType,
-            },
-          }),
-        );
-
-        pingTimer = window.setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'ping' }));
-          }
-        }, 25_000);
-      };
-
-      ws.onmessage = (event) => {
-        if (cancelled) return;
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-
-        if (msg.type === 'presence:sync' && Array.isArray(msg.devices)) {
-          const synced: Device[] = msg.devices
-            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-            .map((item) => ({
-              id: String(item.id || ''),
-              name: String(item.name || 'Nearby Device'),
-              color: String(item.color || '#3b82f6'),
-              deviceType: (item.deviceType as DeviceType) || 'desktop',
-              isSelf: item.id === self.id,
-            }))
-            .filter((d) => Boolean(d.id));
-          setDevices(synced);
-        } else if (msg.type === 'share:receive') {
-          setCopiedText(false);
-          setReceivedData({
-            fromName: String(msg.fromName || 'Nearby Device'),
-            fromColor: String(msg.fromColor || '#3b82f6'),
-            text: typeof msg.text === 'string' ? msg.text : '',
-            timestamp: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
-            fileUrl: isSafeFileUrl(typeof msg.fileUrl === 'string' ? msg.fileUrl : undefined)
-              ? String(msg.fileUrl)
-              : undefined,
-            fileName: typeof msg.fileName === 'string' ? msg.fileName : undefined,
-            fileSize: typeof msg.fileSize === 'number' ? msg.fileSize : undefined,
-          });
-        } else if (msg.type === 'share:ack') {
-          if (msg.delivered) {
-            showToast('success', 'Sent successfully!');
-          } else {
-            showToast('error', String(msg.error || 'Device went offline before delivery.'));
+        if (Array.isArray(data.messages)) {
+          for (const msg of data.messages) {
+            handleIncomingMessage(msg);
           }
         }
-      };
-
-      ws.onclose = () => {
-        clearTimers();
-        if (wsRef.current === ws) {
-          wsRef.current = null;
+      } catch {
+        if (!cancelled) {
+          setConnectionState('reconnecting');
         }
+      }
+    };
+
+    const connectHttpTransport = async (attempt = 0) => {
+      if (cancelled) return;
+      setConnectionState(attempt > 0 ? 'reconnecting' : 'connecting');
+      setConnectionError(null);
+
+      try {
+        const res = await fetch('/api/nearby/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({ roomId: activeRoomId, device: devicePayload }),
+        });
+
         if (cancelled) return;
 
-        // If WS never connected (e.g., static hosting without server.ts), fall back to Supabase if configured
-        if (!hasConnectedWsOnce && reconnectAttempt === 0 && isSupabaseConfigured) {
+        // Purely static deployment (e.g., GitHub Pages) has no /api/nearby/join route
+        const contentType = res.headers.get('content-type') || '';
+        if ((res.status === 404 || res.status === 405 || !contentType.includes('application/json')) && isSupabaseConfigured) {
           connectSupabaseFallback();
           return;
         }
 
-        reconnectAttempt += 1;
-        const delayMs = Math.min(1000 * Math.pow(2, Math.min(reconnectAttempt - 1, 3)), 8000);
-        setConnectionState('reconnecting');
-        reconnectTimer = window.setTimeout(() => {
-          connectWebSocket();
-        }, delayMs);
-      };
+        if (!res.ok) {
+          throw new Error(`Join failed with status ${res.status}`);
+        }
 
-      ws.onerror = () => {
-        // Handled by onclose
-      };
+        const data = (await res.json()) as { devices?: unknown };
+        transportRef.current = 'http';
+        applyDeviceList(data.devices);
+        setConnectionState('connected');
+        setConnectionError(null);
+
+        // Attach SSE for instant real-time pushes + periodic heartbeat/poll backup
+        startEventStream();
+        clearTimers();
+        pollTimer = window.setInterval(() => {
+          void pollServer();
+        }, 3000);
+      } catch {
+        if (cancelled) return;
+        const delayMs = Math.min(1000 * Math.pow(2, Math.min(attempt, 3)), 6000);
+        setConnectionState('reconnecting');
+        retryTimer = window.setTimeout(() => {
+          void connectHttpTransport(attempt + 1);
+        }, delayMs);
+      }
     };
 
-    connectWebSocket();
+    void connectHttpTransport(0);
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && transportRef.current === 'ws') {
-        const ws = wsRef.current;
-        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-          reconnectAttempt = 0;
-          connectWebSocket();
+      if (document.visibilityState === 'visible' && transportRef.current === 'http') {
+        void pollServer();
+        if (!eventSourceRef.current || eventSourceRef.current.readyState === EventSource.CLOSED) {
+          startEventStream();
         }
       }
     };
 
+    const handlePageUnload = () => {
+      if (transportRef.current === 'http' && typeof navigator.sendBeacon === 'function') {
+        const payload = JSON.stringify({ roomId: activeRoomId, deviceId: self.id });
+        navigator.sendBeacon('/api/nearby/leave', new Blob([payload], { type: 'application/json' }));
+      }
+    };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageUnload);
 
     return () => {
       cancelled = true;
       clearTimers();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageUnload);
 
-      if (wsRef.current) {
-        try {
-          if (wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({ type: 'leave' }));
-          }
-          wsRef.current.close();
-        } catch {
-          // ignore
-        }
-        wsRef.current = null;
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+
+      if (transportRef.current === 'http') {
+        void fetch('/api/nearby/leave', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({ roomId: activeRoomId, deviceId: self.id }),
+        }).catch(() => {});
       }
 
       if (supabaseChannelRef.current) {
@@ -499,7 +543,7 @@ const NearbyDevices = () => {
       setDevices([]);
       setConnectionState('idle');
     };
-  }, [activeRoomId, isOptedIn, self, showToast]);
+  }, [activeRoomId, isOptedIn, self]);
 
   const uploadViaTmpFiles = (file: File, input: HTMLInputElement) => {
     const formData = new FormData();
@@ -597,7 +641,6 @@ const NearbyDevices = () => {
             setUploadError('Failed to process uploaded file.');
           }
         } else if (xhr.status === 404 || xhr.status === 405) {
-          // Static deployment fallback
           uploadViaTmpFiles(file, input);
         } else {
           setUploadingFile(false);
@@ -638,20 +681,41 @@ const NearbyDevices = () => {
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDevice || (!message.trim() && !attachedFileUrl)) return;
+    if (!selectedDevice || (!message.trim() && !attachedFileUrl) || !activeRoomId) return;
 
-    if (transportRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'share:send',
-          targetId: selectedDevice.id,
-          text: message,
-          fileUrl: attachedFileUrl,
-          fileName: attachedFileName,
-          fileSize: attachedFileSize,
-        }),
-      );
+    const target = selectedDevice;
+    const textPayload = message;
+    const fileUrlPayload = attachedFileUrl;
+    const fileNamePayload = attachedFileName;
+    const fileSizePayload = attachedFileSize;
+
+    if (transportRef.current === 'http') {
       closeModal();
+      try {
+        const res = await fetch('/api/nearby/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            roomId: activeRoomId,
+            fromId: self.id,
+            fromName: self.name,
+            fromColor: self.color,
+            targetId: target.id,
+            text: textPayload,
+            fileUrl: fileUrlPayload,
+            fileName: fileNamePayload,
+            fileSize: fileSizePayload,
+          }),
+        });
+        const data = (await res.json()) as { delivered?: boolean; error?: string };
+        if (res.ok && data.delivered) {
+          showToast('success', `Sent to ${target.name}`);
+        } else {
+          showToast('error', data.error || 'Device went offline before delivery.');
+        }
+      } catch {
+        showToast('error', 'Failed to deliver message. Check your connection.');
+      }
       return;
     }
 
@@ -660,16 +724,16 @@ const NearbyDevices = () => {
         type: 'broadcast',
         event: 'share_data',
         payload: {
-          targetId: selectedDevice.id,
+          targetId: target.id,
           fromName: self.name,
           fromColor: self.color,
-          text: message,
-          fileUrl: attachedFileUrl,
-          fileName: attachedFileName,
-          fileSize: attachedFileSize,
+          text: textPayload,
+          fileUrl: fileUrlPayload,
+          fileName: fileNamePayload,
+          fileSize: fileSizePayload,
         },
       });
-      showToast('success', `Sent to ${selectedDevice.name}`);
+      showToast('success', `Sent to ${target.name}`);
       closeModal();
       return;
     }
