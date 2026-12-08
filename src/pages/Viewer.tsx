@@ -145,7 +145,7 @@ const Viewer = () => {
             onClick={handleCopy}
             className="flex items-center gap-2 bg-secondary text-secondary-foreground hover:bg-muted px-4 py-2 rounded-lg font-medium transition-colors"
           >
-            {copied ? <Check size={16} className="text-green-600" /> : <Copy size={16} />}
+            {copied ? <Check size={16} className="text-brand-teal" /> : <Copy size={16} />}
             {copied ? 'Copied' : 'Copy'}
           </button>
           <button 
@@ -158,7 +158,7 @@ const Viewer = () => {
         </div>
       </div>
 
-      <div className="bg-card border rounded-xl overflow-hidden shadow-sm">
+      <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-xl overflow-hidden shadow-sm">
         {type === 'code' ? (
           <div className="overflow-x-auto text-sm">
             <Highlight

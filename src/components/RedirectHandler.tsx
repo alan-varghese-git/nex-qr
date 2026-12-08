@@ -239,7 +239,7 @@ const RedirectHandler = () => {
   if (isPasswordProtected) {
     return (
       <div className="min-h-[80vh] flex flex-col items-center justify-center p-4">
-        <div className="bg-card border rounded-2xl p-8 shadow-xl w-full max-w-md text-center space-y-6">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-8 shadow-xl w-full max-w-md text-center space-y-6">
           <div className="mx-auto w-16 h-16 bg-primary/10 rounded-full flex items-center justify-center text-primary">
             <Lock className="w-8 h-8" />
           </div>
@@ -272,7 +272,7 @@ const RedirectHandler = () => {
 
   return (
     <div className="min-h-[80vh] flex flex-col items-center justify-center p-4">
-      <div className="bg-card border rounded-2xl p-6 shadow-xl w-full max-w-2xl text-center space-y-6">
+      <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-xl w-full max-w-2xl text-center space-y-6">
         <h2 className="text-2xl font-bold tracking-tight">Shared Content</h2>
         
         <div className="rounded-xl overflow-hidden bg-muted/30 border border-border/50 flex items-center justify-center min-h-[300px] p-4">

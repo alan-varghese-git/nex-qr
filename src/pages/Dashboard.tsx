@@ -209,16 +209,16 @@ const Dashboard = () => {
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-        <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
-          <div className="p-4 bg-primary/10 rounded-xl text-primary">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm flex items-center gap-4">
+          <div className="p-4 bg-primary/15 rounded-xl text-primary">
             <QrCode size={24} />
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Total QR Codes</p>
-            <h2 className="text-3xl font-bold mt-1">{qrcodes.length}</h2>
+            <h2 className="text-3xl font-bold mt-1 tabular-nums">{qrcodes.length}</h2>
           </div>
         </div>
-        <div className="bg-card/85 backdrop-blur-sm border rounded-2xl p-6 shadow-sm flex items-center gap-4">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm flex items-center gap-4">
           <div className="p-4 bg-brand-teal/15 rounded-xl text-brand-teal">
             <MousePointerClick size={24} />
           </div>
@@ -227,7 +227,7 @@ const Dashboard = () => {
             <h2 className="text-3xl font-bold mt-1 tabular-nums">{totalScans}</h2>
           </div>
         </div>
-        <div className="bg-card/85 backdrop-blur-sm border rounded-2xl p-6 shadow-sm flex items-center gap-4">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm flex items-center gap-4">
           <div className="p-4 bg-brand-gold/15 rounded-xl text-brand-gold">
             <Database size={24} />
           </div>
@@ -238,7 +238,7 @@ const Dashboard = () => {
         </div>
       </div>
 
-      <div className="bg-card border rounded-2xl shadow-sm overflow-hidden">
+      <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl shadow-sm overflow-hidden">
         <div className="p-6 border-b">
           <h3 className="font-semibold text-lg">My Dynamic QR Codes</h3>
         </div>
@@ -265,7 +265,7 @@ const Dashboard = () => {
                   return (
                     <tr key={qr.short_id} className="hover:bg-muted/30 transition-colors">
                       <td className="px-6 py-4">
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-medium bg-primary/10 text-primary">
                           {qr.type}
                         </span>
                       </td>
@@ -274,24 +274,24 @@ const Dashboard = () => {
                       </td>
                       <td className="px-6 py-4">
                         {status === 'paused' ? (
-                          <span className="inline-flex items-center gap-1 text-xs text-amber-600 bg-amber-500/10 px-2 py-0.5 rounded-full font-medium">
+                          <span className="inline-flex items-center gap-1 text-xs text-brand-gold bg-brand-gold/10 px-2 py-0.5 rounded-md font-medium">
                             <Lock size={12} /> Paused
                           </span>
                         ) : status === 'expired' ? (
-                          <span className="inline-flex items-center gap-1 text-xs text-destructive bg-destructive/10 px-2 py-0.5 rounded-full font-medium">
+                          <span className="inline-flex items-center gap-1 text-xs text-destructive bg-destructive/10 px-2 py-0.5 rounded-md font-medium">
                             Expired
                           </span>
                         ) : status === 'limit' ? (
-                          <span className="inline-flex items-center gap-1 text-xs text-amber-600 bg-amber-500/10 px-2 py-0.5 rounded-full font-medium">
+                          <span className="inline-flex items-center gap-1 text-xs text-brand-gold bg-brand-gold/10 px-2 py-0.5 rounded-md font-medium">
                             Limit Reached
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 text-xs text-green-600 bg-green-500/10 px-2 py-0.5 rounded-full font-medium">
+                          <span className="inline-flex items-center gap-1 text-xs text-brand-teal bg-brand-teal/10 px-2 py-0.5 rounded-md font-medium">
                             Active
                           </span>
                         )}
                       </td>
-                      <td className="px-6 py-4 font-medium">{qr.scans || 0}</td>
+                      <td className="px-6 py-4 font-medium tabular-nums">{qr.scans || 0}</td>
                       <td className="px-6 py-4 text-right">
                         <div className="inline-flex items-center gap-1.5">
                           <a
@@ -354,8 +354,8 @@ const Dashboard = () => {
 
       {/* Edit Modal */}
       {editingQr && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-card border rounded-2xl p-6 w-full max-w-lg shadow-2xl space-y-6">
+        <div className="fixed inset-0 bg-black/55 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-card/95 backdrop-blur-md border border-border/80 rounded-2xl p-6 w-full max-w-lg shadow-2xl space-y-6">
             <div className="flex justify-between items-center border-b pb-4">
               <h3 className="font-semibold text-lg">Edit Dynamic QR Code</h3>
               <button onClick={() => setEditingQr(null)} className="p-1 hover:bg-muted rounded-full">
@@ -458,8 +458,8 @@ const Dashboard = () => {
 
       {/* Analytics Modal */}
       {analyticsQr && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-card border rounded-2xl p-6 w-full max-w-2xl shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 bg-black/55 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-card/95 backdrop-blur-md border border-border/80 rounded-2xl p-6 w-full max-w-2xl shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-center border-b pb-4">
               <div>
                 <h3 className="font-semibold text-lg">QR Analytics Report</h3>
@@ -475,14 +475,14 @@ const Dashboard = () => {
                 <Eye className="text-primary" size={24} />
                 <div>
                   <p className="text-xs text-muted-foreground">Total Scans</p>
-                  <p className="text-2xl font-bold">{analyticsQr.scans || 0}</p>
+                  <p className="text-2xl font-bold tabular-nums">{analyticsQr.scans || 0}</p>
                 </div>
               </div>
               <div className="p-4 bg-muted/40 rounded-xl border flex items-center gap-3">
-                <Smartphone className="text-green-600" size={24} />
+                <Smartphone className="text-brand-teal" size={24} />
                 <div>
                   <p className="text-xs text-muted-foreground">Mobile Scans</p>
-                  <p className="text-2xl font-bold">
+                  <p className="text-2xl font-bold tabular-nums">
                     {(analyticsQr.analytics || []).filter(a => a.device === 'mobile').length}
                   </p>
                 </div>

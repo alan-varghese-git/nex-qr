@@ -185,7 +185,7 @@ const QRScanner = () => {
         <p className="text-muted-foreground">Scan QR codes using your camera or by uploading an image.</p>
       </div>
 
-      <div className="bg-card border rounded-xl overflow-hidden shadow-sm">
+      <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-xl overflow-hidden shadow-sm">
         <div className="flex border-b">
           <button 
             onClick={() => { setActiveTab('camera'); setScanResult(null); setScanError(null); }}
@@ -255,14 +255,14 @@ const QRScanner = () => {
       </div>
 
       {scanResult && (
-        <div className="bg-card border rounded-xl p-6 shadow-sm space-y-4">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-xl p-6 shadow-sm space-y-4">
           <h3 className="font-semibold text-lg">Scan Result</h3>
           <div className="p-4 bg-muted rounded-lg break-all font-mono text-sm">
             {scanResult}
           </div>
           <div className="flex gap-3">
             <button onClick={handleCopy} className="flex-1 flex items-center justify-center gap-2 bg-secondary text-secondary-foreground py-2.5 rounded-lg font-medium hover:bg-secondary/80 transition-colors">
-              {copied ? <Check size={18} className="text-green-600" /> : <Copy size={18} />}
+              {copied ? <Check size={18} className="text-brand-teal" /> : <Copy size={18} />}
               {copied ? 'Copied!' : 'Copy'}
             </button>
             {resultIsUrl ? (

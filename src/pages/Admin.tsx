@@ -113,36 +113,36 @@ const Admin = () => {
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-        <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
-          <div className="p-4 bg-primary/10 rounded-xl text-primary">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm flex items-center gap-4">
+          <div className="p-4 bg-primary/15 rounded-xl text-primary">
             <Globe size={24} />
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Total Global Dynamic QRs</p>
-            <h2 className="text-3xl font-bold mt-1">{qrcodes.length}</h2>
+            <h2 className="text-3xl font-bold mt-1 tabular-nums">{qrcodes.length}</h2>
           </div>
         </div>
-        <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
-          <div className="p-4 bg-green-500/10 rounded-xl text-green-600">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm flex items-center gap-4">
+          <div className="p-4 bg-brand-teal/15 rounded-xl text-brand-teal">
             <Eye size={24} />
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Total Platform Scans</p>
-            <h2 className="text-3xl font-bold mt-1">{totalGlobalScans}</h2>
+            <h2 className="text-3xl font-bold mt-1 tabular-nums">{totalGlobalScans}</h2>
           </div>
         </div>
-        <div className="bg-card border rounded-2xl p-6 shadow-sm flex items-center gap-4">
-          <div className="p-4 bg-amber-500/10 rounded-xl text-amber-600">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm flex items-center gap-4">
+          <div className="p-4 bg-brand-gold/15 rounded-xl text-brand-gold">
             <Lock size={24} />
           </div>
           <div>
             <p className="text-sm font-medium text-muted-foreground">Moderated / Disabled</p>
-            <h2 className="text-3xl font-bold mt-1">{qrcodes.filter((q) => q.is_locked).length}</h2>
+            <h2 className="text-3xl font-bold mt-1 tabular-nums">{qrcodes.filter((q) => q.is_locked).length}</h2>
           </div>
         </div>
       </div>
 
-      <div className="bg-card border rounded-2xl shadow-sm overflow-hidden space-y-4">
+      <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl shadow-sm overflow-hidden space-y-4">
         <div className="p-6 border-b flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
           <h3 className="font-semibold text-lg">Global Dynamic QR Registry</h3>
           <div className="relative w-full sm:w-72">
@@ -182,12 +182,12 @@ const Admin = () => {
                   <td className="px-6 py-4 font-mono text-xs text-muted-foreground">
                     {qr.user_id ? `${qr.user_id.substring(0, 10)}...` : 'Anonymous'}
                   </td>
-                  <td className="px-6 py-4 font-semibold">{qr.scans || 0}</td>
+                  <td className="px-6 py-4 font-semibold tabular-nums">{qr.scans || 0}</td>
                   <td className="px-6 py-4 text-right">
                     <div className="inline-flex items-center gap-2">
                       <button
                         onClick={() => handleToggleLock(qr)}
-                        className={`p-2 rounded-lg border transition-colors ${qr.is_locked ? 'bg-amber-500/10 text-amber-600 border-amber-500/30' : 'hover:bg-muted text-muted-foreground'}`}
+                        className={`p-2 rounded-lg border transition-colors ${qr.is_locked ? 'bg-brand-gold/10 text-brand-gold border-brand-gold/30' : 'hover:bg-muted text-muted-foreground'}`}
                         title={qr.is_locked ? 'Unlock QR' : 'Lock/Disable QR'}
                       >
                         {qr.is_locked ? <Lock size={16} /> : <Unlock size={16} />}

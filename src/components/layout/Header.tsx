@@ -124,7 +124,7 @@ const Header = () => {
       </div>
 
       {isMobileMenuOpen && (
-        <nav className="md:hidden border-t p-4 space-y-2 bg-card">
+        <nav className="md:hidden border-t border-border/70 p-4 space-y-2 bg-card/95 backdrop-blur-md">
           <Link 
             to="/" 
             className={`flex items-center gap-3 p-3 rounded-md transition-colors ${location.pathname === '/' ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-secondary'}`}

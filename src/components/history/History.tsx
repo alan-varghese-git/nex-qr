@@ -118,7 +118,7 @@ const History = () => {
         </div>
       </div>
 
-      <div className="bg-card border rounded-xl shadow-sm overflow-hidden">
+      <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-xl shadow-sm overflow-hidden">
         {isLoading ? (
           <div className="flex justify-center items-center p-12 text-muted-foreground">
             <Loader2 className="animate-spin mr-2" size={24} /> Loading...
@@ -172,7 +172,7 @@ const History = () => {
                         {item.original_url || item.data?.raw || 'Data Payload'}
                       </td>
                       <td className="px-6 py-4">
-                        <span className="inline-flex items-center px-2 py-1 rounded-full bg-primary/10 text-primary text-xs font-medium">
+                        <span className="font-mono tabular-nums text-xs font-semibold text-primary">
                           {item.scans || 0} scans
                         </span>
                       </td>
@@ -255,7 +255,7 @@ const History = () => {
                                   <div className="grid grid-cols-2 gap-2 text-xs">
                                     <div className="bg-background border p-3 rounded-lg">
                                       <div className="text-muted-foreground mb-1">Total Scans</div>
-                                      <div className="text-xl font-bold">{item.scans || 0}</div>
+                                      <div className="text-xl font-bold tabular-nums">{item.scans || 0}</div>
                                     </div>
                                     <div className="bg-background border p-3 rounded-lg">
                                       <div className="text-muted-foreground mb-1">Last Scanned</div>

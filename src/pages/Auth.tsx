@@ -58,7 +58,7 @@ const Auth = () => {
   };
 
   return (
-    <div className="max-w-md mx-auto mt-12 bg-card p-8 rounded-2xl shadow-sm border">
+    <div className="max-w-md mx-auto mt-12 bg-card/85 backdrop-blur-md p-8 rounded-2xl shadow-sm border border-border/80">
       <div className="text-center mb-8">
         <h1 className="text-2xl font-bold">{isLogin ? 'Welcome back' : 'Create an account'}</h1>
         <p className="text-muted-foreground mt-2">Manage your dynamic QR codes and analytics.</p>
@@ -144,7 +144,7 @@ const Auth = () => {
         </div>
 
         {infoMessage && (
-          <div className="flex items-start gap-2 p-3 bg-green-500/10 border border-green-500/30 rounded-xl text-sm text-green-600">
+          <div className="flex items-start gap-2 p-3 bg-brand-teal/10 border border-brand-teal/30 rounded-xl text-sm text-brand-teal">
             <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" />
             <span>{infoMessage}</span>
           </div>

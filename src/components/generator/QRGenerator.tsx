@@ -41,8 +41,8 @@ const QRGenerator = () => {
 
   // Customization state for qr-code-styling (initialized from user Settings defaults)
   const [styleOptions, setStyleOptions] = useState<Omit<Options, 'data'>>(() => {
-    const fg = localStorage.getItem('defaultFgColor') || '#000000';
-    const bg = localStorage.getItem('defaultBgColor') || '#ffffff';
+    const fg = localStorage.getItem('defaultFgColor') || '#132228';
+    const bg = localStorage.getItem('defaultBgColor') || '#F5EED2';
     return {
       width: 300,
       height: 300,
@@ -336,7 +336,7 @@ const QRGenerator = () => {
       <div className="xl:col-span-8 space-y-6">
         
         {/* Data Input Section */}
-        <div className="bg-card border rounded-xl overflow-hidden shadow-sm">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-xl overflow-hidden shadow-sm">
           <div className="flex overflow-x-auto border-b bg-muted/30 hide-scrollbar p-2 gap-2">
             {tabs.map((tab) => (
               <button
@@ -430,8 +430,8 @@ const QRGenerator = () => {
                       <>
                         <FileCode2 className="w-10 h-10 text-primary mb-3" />
                         <span className="text-sm font-semibold">{codeFile.name}</span>
-                        <span className="text-xs text-muted-foreground mt-1 bg-background px-2 py-0.5 rounded-full border shadow-sm">
-                          {codeFile.ext} • {(codeFile.size / 1024).toFixed(1)} KB
+                        <span className="text-xs font-mono text-muted-foreground mt-1">
+                          {codeFile.ext} &middot; {(codeFile.size / 1024).toFixed(1)} KB
                         </span>
                         <span className="text-xs text-primary mt-3 group-hover:underline">Click or drag to replace</span>
                       </>
@@ -686,7 +686,7 @@ const QRGenerator = () => {
         </div>
 
         {/* Customization Section */}
-        <div className="bg-card border rounded-xl p-5 shadow-sm space-y-5">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-xl p-5 shadow-sm space-y-5">
           <div className="flex items-center gap-2 pb-3 border-b">
             <div className="w-1 h-4 bg-primary rounded-full"></div>
             <h3 className="font-semibold">Design &amp; Customization</h3>
@@ -740,7 +740,7 @@ const QRGenerator = () => {
             {/* Quick Palette */}
             <div className="flex items-center gap-2 pt-1">
               <span className="text-[10px] text-muted-foreground mr-1">Quick palette:</span>
-              {['#000000', '#1e40af', '#15803d', '#7c3aed', '#be123c', '#b45309', '#0f766e'].map(c => (
+              {['#132228', '#589C80', '#B47B0E', '#0F766E', '#1E3A5F', '#7C3AED', '#BE123C'].map(c => (
                 <button
                   key={c}
                   onClick={() => updatePatternColor(c)}
@@ -829,25 +829,25 @@ const QRGenerator = () => {
 
       {/* Right Column: Preview & Actions */}
       <div className="xl:col-span-4">
-        <div className="bg-card border rounded-xl shadow-sm sticky top-20 flex flex-col overflow-hidden">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-xl shadow-sm sticky top-20 flex flex-col overflow-hidden">
           {/* Preview Header */}
           <div className="px-4 pt-4 pb-3 flex items-center justify-between border-b">
             <h3 className="font-semibold text-sm">Live Preview</h3>
-            <span className="text-[10px] px-2 py-0.5 bg-green-500/10 text-green-600 rounded-full font-medium">● Live</span>
+            <span className="text-[11px] font-mono text-brand-teal">Instant</span>
           </div>
 
           {/* QR Display */}
           <div className="px-4 py-4 flex flex-col items-center justify-center">
             {isOverflow ? (
-              <div className="w-[260px] h-[260px] rounded-xl border border-amber-500/30 bg-amber-500/10 flex flex-col items-center justify-center p-5 text-center space-y-2">
-                <AlertCircle className="w-8 h-8 text-amber-600" />
-                <p className="text-sm font-semibold text-amber-700 dark:text-amber-400">Content too large for static QR</p>
+              <div className="w-[260px] h-[260px] rounded-xl border border-brand-gold/40 bg-brand-gold/10 flex flex-col items-center justify-center p-5 text-center space-y-2">
+                <AlertCircle className="w-8 h-8 text-brand-gold" />
+                <p className="text-sm font-semibold text-foreground">Content too large for static QR</p>
                 <p className="text-xs text-muted-foreground">Shorten the text/code or click &ldquo;Make Dynamic&rdquo; below to store it online.</p>
               </div>
             ) : (
               <div
                 className="rounded-xl border shadow-sm flex justify-center items-center p-2 transition-colors"
-                style={{ backgroundColor: styleOptions.backgroundOptions?.color ?? '#ffffff' }}
+                style={{ backgroundColor: styleOptions.backgroundOptions?.color ?? '#F5EED2' }}
               >
                 <AdvancedQRCode options={previewOptions} qrCodeRef={qrRef} />
               </div>
@@ -880,7 +880,7 @@ const QRGenerator = () => {
           
           <div className="w-full p-4 text-center border-t">
             {dynamicUrl ? (
-              <div className="p-3 bg-green-500/10 text-green-600 rounded-lg text-sm font-medium border border-green-500/20 space-y-2">
+              <div className="p-3 bg-brand-teal/10 text-brand-teal rounded-lg text-sm font-medium border border-brand-teal/25 space-y-2">
                 <p>Success! QR is now Dynamic.</p>
                 <div className="flex items-center gap-1.5 bg-background/80 text-foreground p-1.5 rounded border text-xs">
                   <span className="truncate flex-1 font-mono text-left">{dynamicUrl}</span>
@@ -890,7 +890,7 @@ const QRGenerator = () => {
                     className="p-1 hover:bg-muted rounded text-muted-foreground hover:text-foreground"
                     title="Copy dynamic link"
                   >
-                    {copiedDynamic ? <Check size={14} className="text-green-600" /> : <Copy size={14} />}
+                    {copiedDynamic ? <Check size={14} className="text-brand-teal" /> : <Copy size={14} />}
                   </button>
                 </div>
               </div>

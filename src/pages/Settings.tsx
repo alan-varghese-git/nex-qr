@@ -119,7 +119,7 @@ const Settings = () => {
 
       <div className="space-y-6">
         {/* Appearance Settings */}
-        <div className="bg-card border rounded-2xl p-6 shadow-sm space-y-4">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm space-y-4">
           <h2 className="text-lg font-semibold flex items-center gap-2">
             <Sun className="text-primary" size={20} /> Appearance & Theme
           </h2>
@@ -146,7 +146,7 @@ const Settings = () => {
         </div>
 
         {/* QR Defaults */}
-        <div className="bg-card border rounded-2xl p-6 shadow-sm space-y-4">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm space-y-4">
           <h2 className="text-lg font-semibold flex items-center gap-2">
             <Shield className="text-primary" size={20} /> QR Generation Defaults
           </h2>
@@ -186,7 +186,7 @@ const Settings = () => {
         </div>
 
         {/* Scanner Preferences */}
-        <div className="bg-card border rounded-2xl p-6 shadow-sm space-y-4">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm space-y-4">
           <h2 className="text-lg font-semibold">Scanner Preferences</h2>
           <div className="space-y-3">
             <label className="flex items-center justify-between p-3 border rounded-xl cursor-pointer hover:bg-muted/30">
@@ -217,7 +217,7 @@ const Settings = () => {
         </div>
 
         {/* Privacy & Data */}
-        <div className="bg-card border rounded-2xl p-6 shadow-sm space-y-4">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm space-y-4">
           <h2 className="text-lg font-semibold">Privacy & Local Storage</h2>
           <div className="flex flex-wrap items-center gap-4">
             <button
@@ -251,7 +251,7 @@ const Settings = () => {
               </button>
             )}
             {clearedNotice && (
-              <span className="text-sm text-green-600 font-medium flex items-center gap-1">
+              <span className="text-sm text-brand-teal font-medium flex items-center gap-1">
                 <Check size={16} /> Local history cleared!
               </span>
             )}
@@ -259,7 +259,7 @@ const Settings = () => {
         </div>
 
         {/* About & Licenses */}
-        <div className="bg-card border rounded-2xl p-6 shadow-sm space-y-3">
+        <div className="bg-card/85 backdrop-blur-md border border-border/80 rounded-2xl p-6 shadow-sm space-y-3">
           <h2 className="text-lg font-semibold flex items-center gap-2">
             <Info className="text-primary" size={20} /> About NexQR
           </h2>
