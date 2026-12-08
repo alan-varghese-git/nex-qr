@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useCallback } from 'react';
+import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import {
   Radar,
   Smartphone,
@@ -38,6 +38,7 @@ interface Device {
   color: string;
   deviceType?: DeviceType;
   isSelf?: boolean;
+  via?: 'http' | 'supabase';
 }
 
 interface SharedData {
@@ -65,6 +66,9 @@ const generateRoomCode = () => {
 
 const normalizeRoomCode = (raw: string): string =>
   raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+
+const sanitizeTopicKey = (raw: string): string =>
+  raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
 
 const detectDeviceType = (): DeviceType => {
   if (typeof navigator === 'undefined') return 'desktop';
@@ -104,7 +108,7 @@ const NearbyDevices = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialRoomParam = normalizeRoomCode(searchParams.get('room') || '');
 
-  const [networkId, setNetworkId] = useState<string | null>(null);
+  const [networkKeys, setNetworkKeys] = useState<string[]>([]);
   const [networkLoading, setNetworkLoading] = useState(true);
   const [networkError, setNetworkError] = useState<string | null>(null);
 
@@ -117,7 +121,8 @@ const NearbyDevices = () => {
   const [isOptedIn, setIsOptedIn] = useState<boolean>(Boolean(initialRoomParam));
   const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error'>('idle');
   const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [devices, setDevices] = useState<Device[]>([]);
+  const [httpDevices, setHttpDevices] = useState<Device[]>([]);
+  const [supabaseDevices, setSupabaseDevices] = useState<Device[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
 
   // Send state
@@ -133,7 +138,6 @@ const NearbyDevices = () => {
   const [receivedData, setReceivedData] = useState<SharedData | null>(null);
   const [copiedText, setCopiedText] = useState(false);
 
-  // Persistent identity per tab session
   const [self] = useState<Device>(() => ({
     id: nanoid(),
     name: generateDeviceName(),
@@ -144,17 +148,38 @@ const NearbyDevices = () => {
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const supabaseChannelRef = useRef<RealtimeChannel | null>(null);
-  const transportRef = useRef<'http' | 'supabase' | null>(null);
+  const httpAvailableRef = useRef<boolean>(false);
+  const supabaseReadyRef = useRef<boolean>(false);
   const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
 
-  const activeRoomId =
-    roomMode === 'code' && roomCode.length >= 4
-      ? `nearby-room-${roomCode.toLowerCase()}`
-      : networkId
-        ? `local-network-${networkId.replace(/[^a-zA-Z0-9._:-]/g, '-')}`
-        : null;
+  const primaryNetworkId = networkKeys[0] ?? null;
+
+  const activeRoomIds = useMemo(() => {
+    if (roomMode === 'code' && roomCode.length >= 4) {
+      return [`nearby-room-${roomCode.toLowerCase()}`];
+    }
+    if (networkKeys.length > 0) {
+      return Array.from(new Set(networkKeys.map((k) => `local-network-${sanitizeTopicKey(k)}`)));
+    }
+    return [];
+  }, [roomMode, roomCode, networkKeys]);
+
+  const activeRoomIdsKey = activeRoomIds.join('|');
+  const primaryRoomId = activeRoomIds[0] ?? null;
+
+  // Merge devices discovered via built-in HTTP/SSE server and optional Supabase cloud bridge
+  const devices = useMemo(() => {
+    const merged = new Map<string, Device>();
+    for (const d of supabaseDevices) {
+      merged.set(d.id, d);
+    }
+    for (const d of httpDevices) {
+      merged.set(d.id, d);
+    }
+    return Array.from(merged.values());
+  }, [httpDevices, supabaseDevices]);
 
   const showToast = useCallback((type: 'success' | 'error', text: string) => {
     setSendFeedback({ type, text });
@@ -171,88 +196,103 @@ const NearbyDevices = () => {
     };
   }, []);
 
-  // Detect shared local network identifier:
-  // Prefer IPv4 (api.ipify.org) so dual-stack devices on the same Wi-Fi always match the same NAT IP,
-  // with /api/network-id (server-observed IPv4 or IPv6 /64 prefix) as an instant fallback.
-  const resolveNetworkId = useCallback(async (signal?: AbortSignal): Promise<string | null> => {
-    const fetchWithTimeout = async (url: string, timeoutMs: number): Promise<Response> => {
+  // Detect ALL available local network keys (both public IPv4 and server-observed IPv4 / IPv6 /64).
+  // Resolving /api/network-id immediately avoids waiting on blocked third-party IP services while
+  // adding IPv4 as soon as api.ipify.org responds so dual-stack devices always match.
+  const runNetworkDetection = useCallback((signal?: AbortSignal) => {
+    const fetchWithTimeout = async (url: string, timeoutMs: number, includeCreds: boolean): Promise<Response> => {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
       const onParentAbort = () => controller.abort();
       signal?.addEventListener('abort', onParentAbort);
       try {
-        return await fetch(url, { signal: controller.signal, cache: 'no-store' });
+        return await fetch(url, {
+          signal: controller.signal,
+          cache: 'no-store',
+          credentials: includeCreds ? 'include' : 'omit',
+        });
       } finally {
         window.clearTimeout(timeoutId);
         signal?.removeEventListener('abort', onParentAbort);
       }
     };
 
-    const [ipv4Result, serverResult] = await Promise.allSettled([
-      fetchWithTimeout('https://api.ipify.org?format=json', 3500).then(async (res) => {
-        if (!res.ok) throw new Error('ipify failed');
+    const collected: string[] = [];
+    let pendingCount = 2;
+
+    const addKey = (key: string, preferFirst: boolean) => {
+      if (!key || signal?.aborted) return;
+      if (!collected.includes(key)) {
+        if (preferFirst) {
+          collected.unshift(key);
+        } else {
+          collected.push(key);
+        }
+      }
+      setNetworkKeys([...collected]);
+      setNetworkError(null);
+      setNetworkLoading(false);
+    };
+
+    const markDone = () => {
+      pendingCount -= 1;
+      if (pendingCount <= 0 && !signal?.aborted) {
+        if (collected.length === 0) {
+          setNetworkError('Could not auto-detect your Wi-Fi network. You can retry or pair using a Room Code.');
+        }
+        setNetworkLoading(false);
+      }
+    };
+
+    void fetchWithTimeout('/api/network-id', 3000, true)
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return;
+        const data = (await res.json()) as { networkId?: string };
+        if (data.networkId) {
+          addKey(data.networkId.trim(), false);
+        }
+      })
+      .catch(() => {})
+      .finally(markDone);
+
+    void fetchWithTimeout('https://api.ipify.org?format=json', 3500, false)
+      .then(async (res) => {
+        if (!res.ok) return;
         const data = (await res.json()) as { ip?: string };
-        if (data.ip && isIpv4(data.ip)) return data.ip.trim();
-        throw new Error('Non-IPv4 response');
-      }),
-      fetchWithTimeout('/api/network-id', 3500).then(async (res) => {
-        if (!res.ok) throw new Error('server network-id failed');
-        const data = (await res.json()) as { networkId?: string; ip?: string };
-        if (data.networkId) return data.networkId.trim();
-        throw new Error('Missing networkId');
-      }),
-    ]);
-
-    if (ipv4Result.status === 'fulfilled' && ipv4Result.value) {
-      return ipv4Result.value;
-    }
-
-    if (serverResult.status === 'fulfilled' && serverResult.value) {
-      return serverResult.value;
-    }
-
-    return null;
+        if (data.ip && isIpv4(data.ip)) {
+          addKey(data.ip.trim(), true);
+        }
+      })
+      .catch(() => {})
+      .finally(markDone);
   }, []);
 
-  const detectNetwork = useCallback(async () => {
+  const handleRetryNetwork = () => {
     setNetworkLoading(true);
     setNetworkError(null);
-    const detected = await resolveNetworkId();
-    if (detected) {
-      setNetworkId(detected);
-    } else {
-      setNetworkId(null);
-      setNetworkError('Could not auto-detect your Wi-Fi network. You can retry or pair using a Room Code.');
-    }
-    setNetworkLoading(false);
-  }, [resolveNetworkId]);
+    setNetworkKeys([]);
+    runNetworkDetection();
+  };
 
   useEffect(() => {
     const controller = new AbortController();
-    void resolveNetworkId(controller.signal).then((detected) => {
-      if (controller.signal.aborted) return;
-      if (detected) {
-        setNetworkId(detected);
-        setNetworkError(null);
-      } else {
-        setNetworkId(null);
-        setNetworkError('Could not auto-detect your Wi-Fi network. You can retry or pair using a Room Code.');
-      }
-      setNetworkLoading(false);
-    });
+    runNetworkDetection(controller.signal);
     return () => controller.abort();
-  }, [resolveNetworkId]);
+  }, [runNetworkDetection]);
 
-  // Connect via built-in HTTP + SSE real-time API (works even behind proxies that block WebSockets),
-  // falling back to Supabase Realtime only on purely static hosts where /api/nearby/join does not exist.
+  // Connect via built-in HTTP + SSE real-time API (primary) and optional silent Supabase cloud bridge
   useEffect(() => {
-    if (!isOptedIn || !activeRoomId) {
+    const roomIds = activeRoomIdsKey ? activeRoomIdsKey.split('|') : [];
+    const primaryRoom = roomIds[0];
+    if (!isOptedIn || roomIds.length === 0 || !primaryRoom) {
       return;
     }
 
     let cancelled = false;
     let pollTimer: number | null = null;
     let retryTimer: number | null = null;
+    const sessionId = nanoid();
 
     const devicePayload = {
       id: self.id,
@@ -261,9 +301,9 @@ const NearbyDevices = () => {
       deviceType: self.deviceType || 'desktop',
     };
 
-    const applyDeviceList = (rawDevices: unknown) => {
-      if (!Array.isArray(rawDevices)) return;
-      const synced: Device[] = rawDevices
+    const parseDevices = (rawDevices: unknown, via: 'http' | 'supabase'): Device[] => {
+      if (!Array.isArray(rawDevices)) return [];
+      return rawDevices
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
         .map((item) => ({
           id: String(item.id || ''),
@@ -271,9 +311,9 @@ const NearbyDevices = () => {
           color: String(item.color || '#3b82f6'),
           deviceType: (item.deviceType as DeviceType) || 'desktop',
           isSelf: item.id === self.id,
+          via,
         }))
         .filter((d) => Boolean(d.id));
-      setDevices(synced);
     };
 
     const handleIncomingMessage = (msg: Record<string, unknown>) => {
@@ -312,18 +352,17 @@ const NearbyDevices = () => {
       }
     };
 
-    const connectSupabaseFallback = () => {
-      if (cancelled || !isSupabaseConfigured) {
-        setConnectionState('error');
-        setConnectionError('Unable to reach the nearby discovery service. Check your connection and retry.');
+    // Optional Supabase Realtime bridge (silent unless it is the sole transport on a static host)
+    const startSupabaseBridge = (isPrimary: boolean) => {
+      if (cancelled || !isSupabaseConfigured || supabaseChannelRef.current) {
+        if (isPrimary && !cancelled) {
+          setConnectionState('error');
+          setConnectionError('Unable to reach the nearby discovery service. Check your connection and retry.');
+        }
         return;
       }
 
-      transportRef.current = 'supabase';
-      setConnectionState('connecting');
-      setConnectionError(null);
-
-      const channel = supabase.channel(activeRoomId, {
+      const channel = supabase.channel(primaryRoom, {
         config: {
           presence: {
             key: self.id,
@@ -333,6 +372,7 @@ const NearbyDevices = () => {
 
       channel
         .on('presence', { event: 'sync' }, () => {
+          if (cancelled) return;
           const state = channel.presenceState();
           const onlineDevices: Device[] = [];
 
@@ -346,13 +386,15 @@ const NearbyDevices = () => {
                 color: presence.color || '#3b82f6',
                 deviceType: presence.deviceType || 'desktop',
                 isSelf: key === self.id,
+                via: 'supabase',
               });
             }
           }
 
-          setDevices(onlineDevices);
+          setSupabaseDevices(onlineDevices);
         })
         .on('broadcast', { event: 'share_data' }, (payload) => {
+          if (cancelled) return;
           const data = payload.payload;
           if (data?.targetId === self.id) {
             handleIncomingMessage(data);
@@ -361,7 +403,9 @@ const NearbyDevices = () => {
         .subscribe(async (status) => {
           if (cancelled) return;
           if (status === 'SUBSCRIBED') {
+            supabaseReadyRef.current = true;
             setConnectionState('connected');
+            setConnectionError(null);
             await channel.track({
               name: self.name,
               color: self.color,
@@ -369,8 +413,12 @@ const NearbyDevices = () => {
               onlineAt: new Date().toISOString(),
             });
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            setConnectionState('error');
-            setConnectionError('Realtime connection failed. Please try again.');
+            supabaseReadyRef.current = false;
+            // Only surface an error if the built-in HTTP server is NOT connected
+            if (isPrimary && !httpAvailableRef.current) {
+              setConnectionState('error');
+              setConnectionError('Realtime connection failed. Please try again.');
+            }
           }
         });
 
@@ -385,21 +433,23 @@ const NearbyDevices = () => {
       }
 
       const params = new URLSearchParams({
-        roomId: activeRoomId,
+        roomId: primaryRoom,
+        roomIds: roomIds.join(','),
         deviceId: devicePayload.id,
+        sessionId,
         name: devicePayload.name,
         color: devicePayload.color,
         deviceType: devicePayload.deviceType,
       });
 
-      const es = new EventSource(`/api/nearby/events?${params.toString()}`);
+      const es = new EventSource(`/api/nearby/events?${params.toString()}`, { withCredentials: true });
       eventSourceRef.current = es;
 
       es.addEventListener('presence', (event) => {
         if (cancelled) return;
         try {
           const data = JSON.parse((event as MessageEvent).data) as { devices?: unknown };
-          applyDeviceList(data.devices);
+          setHttpDevices(parseDevices(data.devices, 'http'));
           setConnectionState('connected');
           setConnectionError(null);
         } catch {
@@ -424,12 +474,15 @@ const NearbyDevices = () => {
         const res = await fetch('/api/nearby/poll', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           cache: 'no-store',
-          body: JSON.stringify({ roomId: activeRoomId, device: devicePayload }),
+          body: JSON.stringify({ roomId: primaryRoom, roomIds, sessionId, device: devicePayload }),
         });
-        if (!res.ok || cancelled) return;
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json') || cancelled) return;
         const data = (await res.json()) as { devices?: unknown; messages?: Record<string, unknown>[] };
-        applyDeviceList(data.devices);
+        httpAvailableRef.current = true;
+        setHttpDevices(parseDevices(data.devices, 'http'));
         setConnectionState('connected');
         setConnectionError(null);
 
@@ -439,7 +492,7 @@ const NearbyDevices = () => {
           }
         }
       } catch {
-        if (!cancelled) {
+        if (!cancelled && !supabaseReadyRef.current) {
           setConnectionState('reconnecting');
         }
       }
@@ -454,16 +507,17 @@ const NearbyDevices = () => {
         const res = await fetch('/api/nearby/join', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           cache: 'no-store',
-          body: JSON.stringify({ roomId: activeRoomId, device: devicePayload }),
+          body: JSON.stringify({ roomId: primaryRoom, roomIds, sessionId, device: devicePayload }),
         });
 
         if (cancelled) return;
 
-        // Purely static deployment (e.g., GitHub Pages) has no /api/nearby/join route
         const contentType = res.headers.get('content-type') || '';
-        if ((res.status === 404 || res.status === 405 || !contentType.includes('application/json')) && isSupabaseConfigured) {
-          connectSupabaseFallback();
+        if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+          httpAvailableRef.current = false;
+          startSupabaseBridge(true);
           return;
         }
 
@@ -472,17 +526,22 @@ const NearbyDevices = () => {
         }
 
         const data = (await res.json()) as { devices?: unknown };
-        transportRef.current = 'http';
-        applyDeviceList(data.devices);
+        httpAvailableRef.current = true;
+        setHttpDevices(parseDevices(data.devices, 'http'));
         setConnectionState('connected');
         setConnectionError(null);
 
-        // Attach SSE for instant real-time pushes + periodic heartbeat/poll backup
+        // Attach SSE for instant push + periodic poll heartbeat (works through all proxies)
         startEventStream();
         clearTimers();
         pollTimer = window.setInterval(() => {
           void pollServer();
-        }, 3000);
+        }, 2500);
+
+        // Also start silent Supabase cloud bridge if configured (bridges across separate deployments)
+        if (isSupabaseConfigured) {
+          startSupabaseBridge(false);
+        }
       } catch {
         if (cancelled) return;
         const delayMs = Math.min(1000 * Math.pow(2, Math.min(attempt, 3)), 6000);
@@ -496,7 +555,7 @@ const NearbyDevices = () => {
     void connectHttpTransport(0);
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && transportRef.current === 'http') {
+      if (document.visibilityState === 'visible' && httpAvailableRef.current) {
         void pollServer();
         if (!eventSourceRef.current || eventSourceRef.current.readyState === EventSource.CLOSED) {
           startEventStream();
@@ -505,8 +564,8 @@ const NearbyDevices = () => {
     };
 
     const handlePageUnload = () => {
-      if (transportRef.current === 'http' && typeof navigator.sendBeacon === 'function') {
-        const payload = JSON.stringify({ roomId: activeRoomId, deviceId: self.id });
+      if (httpAvailableRef.current && typeof navigator.sendBeacon === 'function') {
+        const payload = JSON.stringify({ deviceId: self.id, sessionId });
         navigator.sendBeacon('/api/nearby/leave', new Blob([payload], { type: 'application/json' }));
       }
     };
@@ -525,12 +584,13 @@ const NearbyDevices = () => {
         eventSourceRef.current = null;
       }
 
-      if (transportRef.current === 'http') {
+      if (httpAvailableRef.current) {
         void fetch('/api/nearby/leave', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           keepalive: true,
-          body: JSON.stringify({ roomId: activeRoomId, deviceId: self.id }),
+          body: JSON.stringify({ deviceId: self.id, sessionId }),
         }).catch(() => {});
       }
 
@@ -539,11 +599,13 @@ const NearbyDevices = () => {
         supabaseChannelRef.current = null;
       }
 
-      transportRef.current = null;
-      setDevices([]);
+      httpAvailableRef.current = false;
+      supabaseReadyRef.current = false;
+      setHttpDevices([]);
+      setSupabaseDevices([]);
       setConnectionState('idle');
     };
-  }, [activeRoomId, isOptedIn, self]);
+  }, [activeRoomIdsKey, isOptedIn, self]);
 
   const uploadViaTmpFiles = (file: File, input: HTMLInputElement) => {
     const formData = new FormData();
@@ -609,7 +671,8 @@ const NearbyDevices = () => {
     try {
       if (uploadXhrRef.current) uploadXhrRef.current.abort();
 
-      if (transportRef.current === 'supabase') {
+      // If peer is only connected over Supabase (different deployment), upload to public temporary host
+      if (!httpAvailableRef.current || selectedDevice?.via === 'supabase') {
         uploadViaTmpFiles(file, input);
         return;
       }
@@ -617,6 +680,7 @@ const NearbyDevices = () => {
       const xhr = new XMLHttpRequest();
       uploadXhrRef.current = xhr;
       xhr.open('POST', '/api/nearby/upload', true);
+      xhr.withCredentials = true;
       xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
       xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
 
@@ -681,7 +745,7 @@ const NearbyDevices = () => {
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDevice || (!message.trim() && !attachedFileUrl) || !activeRoomId) return;
+    if (!selectedDevice || (!message.trim() && !attachedFileUrl) || !primaryRoomId) return;
 
     const target = selectedDevice;
     const textPayload = message;
@@ -689,14 +753,18 @@ const NearbyDevices = () => {
     const fileNamePayload = attachedFileName;
     const fileSizePayload = attachedFileSize;
 
-    if (transportRef.current === 'http') {
+    const preferSupabase = target.via === 'supabase' && supabaseReadyRef.current && supabaseChannelRef.current;
+
+    if (!preferSupabase && httpAvailableRef.current) {
       closeModal();
       try {
         const res = await fetch('/api/nearby/send', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({
-            roomId: activeRoomId,
+            roomId: primaryRoomId,
+            roomIds: activeRoomIds,
             fromId: self.id,
             fromName: self.name,
             fromColor: self.color,
@@ -710,20 +778,40 @@ const NearbyDevices = () => {
         const data = (await res.json()) as { delivered?: boolean; error?: string };
         if (res.ok && data.delivered) {
           showToast('success', `Sent to ${target.name}`);
-        } else {
-          showToast('error', data.error || 'Device went offline before delivery.');
+          return;
         }
+        // Fallback to Supabase if target was only reachable there
+        if (supabaseReadyRef.current && supabaseChannelRef.current) {
+          await supabaseChannelRef.current.send({
+            type: 'broadcast',
+            event: 'share_data',
+            payload: {
+              messageId: nanoid(),
+              targetId: target.id,
+              fromName: self.name,
+              fromColor: self.color,
+              text: textPayload,
+              fileUrl: fileUrlPayload,
+              fileName: fileNamePayload,
+              fileSize: fileSizePayload,
+            },
+          });
+          showToast('success', `Sent to ${target.name}`);
+          return;
+        }
+        showToast('error', data.error || 'Device went offline before delivery.');
       } catch {
         showToast('error', 'Failed to deliver message. Check your connection.');
       }
       return;
     }
 
-    if (transportRef.current === 'supabase' && supabaseChannelRef.current) {
+    if (supabaseReadyRef.current && supabaseChannelRef.current) {
       await supabaseChannelRef.current.send({
         type: 'broadcast',
         event: 'share_data',
         payload: {
+          messageId: nanoid(),
           targetId: target.id,
           fromName: self.name,
           fromColor: self.color,
@@ -768,8 +856,8 @@ const NearbyDevices = () => {
     setRoomCode('');
     setRoomCodeInput('');
     setSearchParams({}, { replace: true });
-    if (!networkId && !networkLoading) {
-      void detectNetwork();
+    if (networkKeys.length === 0 && !networkLoading) {
+      handleRetryNetwork();
     }
   };
 
@@ -828,7 +916,7 @@ const NearbyDevices = () => {
                 <p>{networkError}</p>
                 <button
                   type="button"
-                  onClick={() => void detectNetwork()}
+                  onClick={handleRetryNetwork}
                   className="mt-1.5 inline-flex items-center gap-1 font-semibold underline"
                 >
                   <RefreshCw className="w-3 h-3" /> Retry network detection
@@ -842,9 +930,9 @@ const NearbyDevices = () => {
               <ShieldAlert className="w-4 h-4 mt-0.5 flex-shrink-0" />
               <span>
                 You will appear to nearby devices as <strong>{self.name}</strong>
-                {networkId ? (
+                {primaryNetworkId ? (
                   <>
-                    {' '}on network <strong className="font-mono text-xs">{networkId}</strong>
+                    {' '}on network <strong className="font-mono text-xs">{primaryNetworkId}</strong>
                   </>
                 ) : null}
                 .
@@ -858,7 +946,7 @@ const NearbyDevices = () => {
                 setRoomMode('network');
                 setIsOptedIn(true);
               }}
-              disabled={!networkId}
+              disabled={!primaryNetworkId}
               className="w-full bg-primary text-primary-foreground py-3 rounded-xl font-semibold hover:bg-primary/90 transition-all hover:scale-[1.01] active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Enable Wi-Fi Discovery
@@ -966,7 +1054,7 @@ const NearbyDevices = () => {
             ) : (
               <>
                 <Wifi className="w-4 h-4 text-primary" />
-                <span className="font-mono text-xs">{networkId || 'Local Network'}</span>
+                <span className="font-mono text-xs">{primaryNetworkId || 'Local Network'}</span>
               </>
             )}
           </div>
@@ -985,7 +1073,7 @@ const NearbyDevices = () => {
             {roomMode === 'code' ? 'Share Room' : 'Pair via Code'}
           </button>
 
-          {roomMode === 'code' && networkId && (
+          {roomMode === 'code' && primaryNetworkId && (
             <button
               type="button"
               onClick={handleSwitchToLocalNetwork}
@@ -1046,8 +1134,8 @@ const NearbyDevices = () => {
               <p className="font-medium text-foreground">No other devices found yet.</p>
               <p className="text-sm mt-1 max-w-md">
                 {roomMode === 'code'
-                  ? `Open NexQR on another device and enter code ${roomCode}, or scan the Room QR code.`
-                  : 'Open Nearby on another device on the same Wi-Fi—or use Pair via Code if your phone is on cellular or a VPN.'}
+                  ? `Open this same NexQR link on another device and enter code ${roomCode}, or scan the Room QR code.`
+                  : 'Open this same NexQR link on another device on the same Wi-Fi—or use Pair via Code if your phone is on cellular or a VPN.'}
               </p>
               <button
                 type="button"

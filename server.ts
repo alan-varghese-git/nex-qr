@@ -15,7 +15,8 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB per file
 const MAX_TOTAL_CACHE_BYTES = 150 * 1024 * 1024; // 150 MB total in memory
 const FILE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const CLIENT_STALE_MS = 20_000; // 20 seconds without heartbeat/ping
+// Allow 2 minutes so backgrounded browser tabs or phones switching apps don't drop off radar
+const CLIENT_STALE_MS = 120_000;
 
 interface StoredFile {
   id: string;
@@ -45,7 +46,8 @@ interface SharedMessage {
 }
 
 interface RoomClient extends DeviceInfo {
-  roomId: string;
+  sessionId: string;
+  roomIds: Set<string>;
   joinedAt: number;
   lastSeen: number;
   ws?: WebSocket;
@@ -57,7 +59,11 @@ interface RoomClient extends DeviceInfo {
 const fileStore = new Map<string, StoredFile>();
 let totalCachedBytes = 0;
 
-const rooms = new Map<string, Map<string, RoomClient>>();
+// Authoritative registry:
+// clientsById: deviceId -> RoomClient
+// rooms: roomId -> Set<deviceId>
+const clientsById = new Map<string, RoomClient>();
+const rooms = new Map<string, Set<string>>();
 
 const expandIpv6 = (ip: string): string[] | null => {
   const withoutZone = ip.split('%')[0].toLowerCase();
@@ -129,8 +135,21 @@ const extractClientIp = (req: http.IncomingMessage): string => {
 
 const sanitizeRoomId = (raw: unknown): string | null => {
   if (typeof raw !== 'string') return null;
-  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9._:-]/g, '-').slice(0, 80);
+  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 80);
   return cleaned.length >= 2 ? cleaned : null;
+};
+
+const parseRoomIds = (rawRoomId: unknown, rawRoomIds: unknown): string[] => {
+  const result = new Set<string>();
+  const single = sanitizeRoomId(rawRoomId);
+  if (single) result.add(single);
+  if (Array.isArray(rawRoomIds)) {
+    for (const item of rawRoomIds.slice(0, 6)) {
+      const clean = sanitizeRoomId(item);
+      if (clean) result.add(clean);
+    }
+  }
+  return Array.from(result);
 };
 
 const sanitizeString = (raw: unknown, maxLen: number, fallback = ''): string => {
@@ -207,61 +226,100 @@ const safeSseSend = (res: express.Response | undefined, event: string, payload: 
   }
 };
 
-const getRoomDevices = (roomId: string): DeviceInfo[] => {
-  const room = rooms.get(roomId);
-  if (!room) return [];
-  return Array.from(room.values()).map((c) => ({
-    id: c.id,
-    name: c.name,
-    color: c.color,
-    deviceType: c.deviceType,
-  }));
+const getDevicesForRoomIds = (roomIds: Iterable<string>): DeviceInfo[] => {
+  const seen = new Map<string, DeviceInfo>();
+  for (const roomId of roomIds) {
+    const memberIds = rooms.get(roomId);
+    if (!memberIds) continue;
+    for (const id of memberIds) {
+      if (seen.has(id)) continue;
+      const client = clientsById.get(id);
+      if (!client) continue;
+      seen.set(id, {
+        id: client.id,
+        name: client.name,
+        color: client.color,
+        deviceType: client.deviceType,
+      });
+    }
+  }
+  return Array.from(seen.values());
 };
 
-const broadcastPresence = (roomId: string) => {
-  const room = rooms.get(roomId);
-  if (!room) return;
-
-  const devices = getRoomDevices(roomId);
-  const payload = {
-    type: 'presence:sync',
-    roomId,
-    devices,
-  };
-
-  for (const client of room.values()) {
-    safeWsSend(client.ws, payload);
-    safeSseSend(client.sseRes, 'presence', payload);
+const broadcastPresenceForRooms = (affectedRoomIds: Iterable<string>) => {
+  const notifiedClients = new Set<string>();
+  for (const roomId of affectedRoomIds) {
+    const memberIds = rooms.get(roomId);
+    if (!memberIds) continue;
+    for (const id of memberIds) {
+      if (notifiedClients.has(id)) continue;
+      notifiedClients.add(id);
+      const client = clientsById.get(id);
+      if (!client) continue;
+      const payload = {
+        type: 'presence:sync',
+        devices: getDevicesForRoomIds(client.roomIds),
+      };
+      safeWsSend(client.ws, payload);
+      safeSseSend(client.sseRes, 'presence', payload);
+    }
   }
 };
 
-const upsertClientInRoom = (
-  roomId: string,
+const upsertClient = (
+  roomIds: string[],
   device: DeviceInfo,
+  sessionId: string,
   opts?: { ws?: WebSocket; sseRes?: express.Response },
-): { client: RoomClient; changed: boolean } => {
-  let room = rooms.get(roomId);
-  if (!room) {
-    room = new Map();
-    rooms.set(roomId, room);
-  }
-
+): { client: RoomClient; affectedRooms: Set<string>; changed: boolean } => {
   const now = Date.now();
-  const existing = room.get(device.id);
+  const nextRoomSet = new Set(roomIds);
+  const affectedRooms = new Set<string>(roomIds);
+  const existing = clientsById.get(device.id);
   let changed = false;
 
   if (existing) {
+    // Check if metadata or rooms changed
     if (
       existing.name !== device.name ||
       existing.color !== device.color ||
-      existing.deviceType !== device.deviceType
+      existing.deviceType !== device.deviceType ||
+      existing.roomIds.size !== nextRoomSet.size
     ) {
       changed = true;
     }
+
+    for (const oldRoom of existing.roomIds) {
+      affectedRooms.add(oldRoom);
+      if (!nextRoomSet.has(oldRoom)) {
+        changed = true;
+        const memberIds = rooms.get(oldRoom);
+        memberIds?.delete(device.id);
+        if (memberIds && memberIds.size === 0) {
+          rooms.delete(oldRoom);
+        }
+      }
+    }
+
+    for (const newRoom of nextRoomSet) {
+      if (!existing.roomIds.has(newRoom)) {
+        changed = true;
+      }
+      let memberIds = rooms.get(newRoom);
+      if (!memberIds) {
+        memberIds = new Set();
+        rooms.set(newRoom, memberIds);
+      }
+      memberIds.add(device.id);
+    }
+
     existing.name = device.name;
     existing.color = device.color;
     existing.deviceType = device.deviceType;
+    existing.roomIds = nextRoomSet;
     existing.lastSeen = now;
+    if (sessionId) existing.sessionId = sessionId;
+
     if (opts?.ws) {
       if (existing.ws && existing.ws !== opts.ws) {
         try {
@@ -273,6 +331,7 @@ const upsertClientInRoom = (
       existing.ws = opts.ws;
       existing.isWsAlive = true;
     }
+
     if (opts?.sseRes) {
       if (existing.sseRes && existing.sseRes !== opts.sseRes && !existing.sseRes.writableEnded) {
         try {
@@ -283,12 +342,14 @@ const upsertClientInRoom = (
       }
       existing.sseRes = opts.sseRes;
     }
-    return { client: existing, changed };
+
+    return { client: existing, affectedRooms, changed };
   }
 
   const client: RoomClient = {
     ...device,
-    roomId,
+    sessionId: sessionId || crypto.randomUUID(),
+    roomIds: nextRoomSet,
     joinedAt: now,
     lastSeen: now,
     ws: opts?.ws,
@@ -296,15 +357,28 @@ const upsertClientInRoom = (
     sseRes: opts?.sseRes,
     inbox: [],
   };
-  room.set(device.id, client);
-  return { client, changed: true };
+
+  clientsById.set(device.id, client);
+  for (const roomId of nextRoomSet) {
+    let memberIds = rooms.get(roomId);
+    if (!memberIds) {
+      memberIds = new Set();
+      rooms.set(roomId, memberIds);
+    }
+    memberIds.add(device.id);
+  }
+
+  return { client, affectedRooms, changed: true };
 };
 
-const removeClientById = (roomId: string, deviceId: string) => {
-  const room = rooms.get(roomId);
-  if (!room) return;
-  const existing = room.get(deviceId);
+const removeClientById = (deviceId: string, expectedSessionId?: string) => {
+  const existing = clientsById.get(deviceId);
   if (!existing) return;
+
+  // Guard against StrictMode / reconnect race where an old cleanup leave arrives after a newer join
+  if (expectedSessionId && existing.sessionId !== expectedSessionId) {
+    return;
+  }
 
   if (existing.sseRes && !existing.sseRes.writableEnded) {
     try {
@@ -313,24 +387,42 @@ const removeClientById = (roomId: string, deviceId: string) => {
       // ignore
     }
   }
-  room.delete(deviceId);
-  if (room.size === 0) {
-    rooms.delete(roomId);
-  } else {
-    broadcastPresence(roomId);
+
+  const affectedRooms = new Set(existing.roomIds);
+  clientsById.delete(deviceId);
+  for (const roomId of affectedRooms) {
+    const memberIds = rooms.get(roomId);
+    memberIds?.delete(deviceId);
+    if (memberIds && memberIds.size === 0) {
+      rooms.delete(roomId);
+    }
   }
+
+  broadcastPresenceForRooms(affectedRooms);
+};
+
+const shareRoom = (a: RoomClient | undefined, b: RoomClient, fallbackRoomIds: string[]): boolean => {
+  if (a) {
+    for (const r of a.roomIds) {
+      if (b.roomIds.has(r)) return true;
+    }
+  }
+  for (const r of fallbackRoomIds) {
+    if (b.roomIds.has(r)) return true;
+  }
+  return false;
 };
 
 const deliverMessageToTarget = (
-  roomId: string,
+  roomIds: string[],
   from: DeviceInfo,
   targetId: string,
   payload: { text: string; fileUrl?: string; fileName?: string; fileSize?: number },
 ): { delivered: boolean; messageId?: string; error?: string } => {
-  const room = rooms.get(roomId);
-  const target = room?.get(targetId);
+  const sender = clientsById.get(from.id);
+  const target = clientsById.get(targetId);
 
-  if (!target) {
+  if (!target || !shareRoom(sender, target, roomIds)) {
     return { delivered: false, error: 'Device is no longer online.' };
   }
 
@@ -348,9 +440,8 @@ const deliverMessageToTarget = (
 
   const wsPayload = { type: 'share:receive', ...message };
   const sentViaWs = safeWsSend(target.ws, wsPayload);
-  const sentViaSse = safeSseSend(target.sseRes, 'share', wsPayload);
+  safeSseSend(target.sseRes, 'share', wsPayload);
 
-  // Also queue in inbox if neither push channel was active, or keep as short backup for HTTP pollers
   if (!sentViaWs) {
     target.inbox.push(message);
     if (target.inbox.length > 50) {
@@ -358,7 +449,7 @@ const deliverMessageToTarget = (
     }
   }
 
-  return { delivered: sentViaWs || sentViaSse || true, messageId: message.messageId };
+  return { delivered: true, messageId: message.messageId };
 };
 
 const parseDeviceBody = (raw: unknown): DeviceInfo | null => {
@@ -378,7 +469,6 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', true);
 
-  // Health & network identifier endpoint
   app.get('/api/network-id', (req, res) => {
     const rawIp = extractClientIp(req);
     const normalized = normalizeNetworkId(rawIp);
@@ -386,46 +476,47 @@ async function startServer() {
     res.json(normalized);
   });
 
-  // Nearby JSON API (works reliably even behind proxies that block WebSockets)
   const jsonParser = express.json({ limit: '100kb' });
   const textOrJsonParser = express.text({ type: ['text/plain', 'application/json'], limit: '100kb' });
 
   app.post('/api/nearby/join', jsonParser, (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const roomId = sanitizeRoomId(body.roomId);
+    const roomIds = parseRoomIds(body.roomId, body.roomIds);
     const device = parseDeviceBody(body.device);
+    const sessionId = sanitizeString(body.sessionId, 64);
 
-    if (!roomId || !device) {
+    if (roomIds.length === 0 || !device) {
       res.status(400).json({ error: 'Invalid room or device identifier.' });
       return;
     }
 
-    const { changed } = upsertClientInRoom(roomId, device);
+    const { client, affectedRooms, changed } = upsertClient(roomIds, device, sessionId);
     if (changed) {
-      broadcastPresence(roomId);
+      broadcastPresenceForRooms(affectedRooms);
     }
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      roomId,
-      devices: getRoomDevices(roomId),
+      roomIds: Array.from(client.roomIds),
+      devices: getDevicesForRoomIds(client.roomIds),
     });
   });
 
   app.post('/api/nearby/poll', jsonParser, (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const roomId = sanitizeRoomId(body.roomId);
+    const roomIds = parseRoomIds(body.roomId, body.roomIds);
     const device = parseDeviceBody(body.device);
+    const sessionId = sanitizeString(body.sessionId, 64);
 
-    if (!roomId || !device) {
+    if (roomIds.length === 0 || !device) {
       res.status(400).json({ error: 'Invalid room or device identifier.' });
       return;
     }
 
-    const { client, changed } = upsertClientInRoom(roomId, device);
+    const { client, affectedRooms, changed } = upsertClient(roomIds, device, sessionId);
     if (changed) {
-      broadcastPresence(roomId);
+      broadcastPresenceForRooms(affectedRooms);
     }
 
     const messages = client.inbox.splice(0, client.inbox.length);
@@ -433,25 +524,23 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      roomId,
-      devices: getRoomDevices(roomId),
+      devices: getDevicesForRoomIds(client.roomIds),
       messages,
     });
   });
 
   app.post('/api/nearby/send', jsonParser, (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const roomId = sanitizeRoomId(body.roomId);
+    const roomIds = parseRoomIds(body.roomId, body.roomIds);
     const fromId = sanitizeString(body.fromId, 64);
     const targetId = sanitizeString(body.targetId, 64);
 
-    if (!roomId || !fromId || !targetId) {
+    if (roomIds.length === 0 || !fromId || !targetId) {
       res.status(400).json({ delivered: false, error: 'Missing room, sender, or target.' });
       return;
     }
 
-    const room = rooms.get(roomId);
-    const sender = room?.get(fromId);
+    const sender = clientsById.get(fromId);
     const fromInfo: DeviceInfo = sender
       ? { id: sender.id, name: sender.name, color: sender.color, deviceType: sender.deviceType }
       : {
@@ -474,7 +563,7 @@ async function startServer() {
       return;
     }
 
-    const result = deliverMessageToTarget(roomId, fromInfo, targetId, {
+    const result = deliverMessageToTarget(roomIds, fromInfo, targetId, {
       text,
       fileUrl,
       fileName,
@@ -497,25 +586,26 @@ async function startServer() {
       body = req.body as Record<string, unknown>;
     }
 
-    const roomId = sanitizeRoomId(body.roomId);
     const deviceId = sanitizeString(body.deviceId, 64);
+    const sessionId = sanitizeString(body.sessionId, 64) || undefined;
 
-    if (roomId && deviceId) {
-      removeClientById(roomId, deviceId);
+    if (deviceId) {
+      removeClientById(deviceId, sessionId);
     }
 
     res.status(204).end();
   });
 
-  // Server-Sent Events stream for instant real-time presence & message pushes over HTTPS
   app.get('/api/nearby/events', (req, res) => {
-    const roomId = sanitizeRoomId(req.query.roomId);
+    const rawRoomIdsQuery = typeof req.query.roomIds === 'string' ? req.query.roomIds.split(',') : [];
+    const roomIds = parseRoomIds(req.query.roomId, rawRoomIdsQuery);
     const deviceId = sanitizeString(req.query.deviceId, 64);
+    const sessionId = sanitizeString(req.query.sessionId, 64);
     const name = sanitizeString(req.query.name, 48, 'Nearby Device');
     const color = sanitizeColor(req.query.color);
     const deviceType = sanitizeDeviceType(req.query.deviceType);
 
-    if (!roomId || !deviceId) {
+    if (roomIds.length === 0 || !deviceId) {
       res.status(400).json({ error: 'Missing roomId or deviceId.' });
       return;
     }
@@ -526,23 +616,22 @@ async function startServer() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    const { client, changed } = upsertClientInRoom(
-      roomId,
+    const { client, affectedRooms, changed } = upsertClient(
+      roomIds,
       { id: deviceId, name, color, deviceType },
+      sessionId,
       { sseRes: res },
     );
 
     if (changed) {
-      broadcastPresence(roomId);
+      broadcastPresenceForRooms(affectedRooms);
     } else {
       safeSseSend(res, 'presence', {
         type: 'presence:sync',
-        roomId,
-        devices: getRoomDevices(roomId),
+        devices: getDevicesForRoomIds(client.roomIds),
       });
     }
 
-    // Flush any messages queued before SSE attached
     if (client.inbox.length > 0) {
       const pending = client.inbox.splice(0, client.inbox.length);
       for (const msg of pending) {
@@ -567,7 +656,6 @@ async function startServer() {
     });
   });
 
-  // Ephemeral file upload for nearby device sharing
   app.post(
     '/api/nearby/upload',
     express.raw({ type: '*/*', limit: `${MAX_FILE_BYTES}b` }),
@@ -628,7 +716,6 @@ async function startServer() {
     },
   );
 
-  // Download endpoint for ephemeral shared files
   app.get('/api/nearby/files/:id', (req, res) => {
     purgeExpiredFiles();
     const { id } = req.params;
@@ -659,7 +746,6 @@ async function startServer() {
 
   const server = http.createServer(app);
 
-  // Mount Vite middleware in dev, or serve static production build
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -682,7 +768,6 @@ async function startServer() {
     });
   }
 
-  // Optional WebSocket endpoint sharing the exact same room state
   const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
@@ -701,12 +786,12 @@ async function startServer() {
   });
 
   wss.on('connection', (ws) => {
-    let currentRoomId: string | null = null;
     let currentDeviceId: string | null = null;
+    let currentSessionId = '';
 
     ws.on('pong', () => {
-      if (currentRoomId && currentDeviceId) {
-        const client = rooms.get(currentRoomId)?.get(currentDeviceId);
+      if (currentDeviceId) {
+        const client = clientsById.get(currentDeviceId);
         if (client && client.ws === ws) {
           client.isWsAlive = true;
           client.lastSeen = Date.now();
@@ -724,8 +809,8 @@ async function startServer() {
       }
 
       if (msg.type === 'ping') {
-        if (currentRoomId && currentDeviceId) {
-          const client = rooms.get(currentRoomId)?.get(currentDeviceId);
+        if (currentDeviceId) {
+          const client = clientsById.get(currentDeviceId);
           if (client) client.lastSeen = Date.now();
         }
         safeWsSend(ws, { type: 'pong' });
@@ -733,36 +818,33 @@ async function startServer() {
       }
 
       if (msg.type === 'join') {
-        const roomId = sanitizeRoomId(msg.roomId);
+        const roomIds = parseRoomIds(msg.roomId, msg.roomIds);
         const device = parseDeviceBody(msg.device);
-        if (!roomId || !device) {
+        const sessionId = sanitizeString(msg.sessionId, 64) || crypto.randomUUID();
+        if (roomIds.length === 0 || !device) {
           safeWsSend(ws, { type: 'error', message: 'Invalid room or device identifier.' });
           return;
         }
 
-        if (currentRoomId && currentDeviceId && (currentRoomId !== roomId || currentDeviceId !== device.id)) {
-          removeClientById(currentRoomId, currentDeviceId);
-        }
-
-        currentRoomId = roomId;
         currentDeviceId = device.id;
-        upsertClientInRoom(roomId, device, { ws });
-        broadcastPresence(roomId);
+        currentSessionId = sessionId;
+        const { affectedRooms } = upsertClient(roomIds, device, sessionId, { ws });
+        broadcastPresenceForRooms(affectedRooms);
         return;
       }
 
       if (msg.type === 'leave') {
-        if (currentRoomId && currentDeviceId) {
-          removeClientById(currentRoomId, currentDeviceId);
-          currentRoomId = null;
+        if (currentDeviceId) {
+          removeClientById(currentDeviceId, currentSessionId);
           currentDeviceId = null;
+          currentSessionId = '';
         }
         return;
       }
 
       if (msg.type === 'share:send') {
-        if (!currentRoomId || !currentDeviceId) return;
-        const sender = rooms.get(currentRoomId)?.get(currentDeviceId);
+        if (!currentDeviceId) return;
+        const sender = clientsById.get(currentDeviceId);
         if (!sender) return;
 
         const targetId = sanitizeString(msg.targetId, 64);
@@ -776,7 +858,7 @@ async function startServer() {
 
         if (!text.trim() && !fileUrl) return;
 
-        const result = deliverMessageToTarget(currentRoomId, sender, targetId, {
+        const result = deliverMessageToTarget(Array.from(sender.roomIds), sender, targetId, {
           text,
           fileUrl,
           fileName,
@@ -793,70 +875,54 @@ async function startServer() {
     });
 
     const handleDisconnect = () => {
-      if (currentRoomId && currentDeviceId) {
-        const existing = rooms.get(currentRoomId)?.get(currentDeviceId);
+      if (currentDeviceId) {
+        const existing = clientsById.get(currentDeviceId);
         if (existing && existing.ws === ws) {
-          removeClientById(currentRoomId, currentDeviceId);
+          removeClientById(currentDeviceId, currentSessionId);
         }
       }
-      currentRoomId = null;
       currentDeviceId = null;
+      currentSessionId = '';
     };
 
     ws.on('close', handleDisconnect);
     ws.on('error', handleDisconnect);
   });
 
-  // Periodic cleanup for expired files and stale HTTP/WS clients
   const maintenanceInterval = setInterval(() => {
     purgeExpiredFiles();
     const now = Date.now();
+    const staleIds: string[] = [];
 
-    for (const [roomId, room] of rooms) {
-      let roomChanged = false;
-      for (const [deviceId, client] of room) {
-        if (client.ws && client.ws.readyState === WebSocket.OPEN) {
-          if (client.isWsAlive === false) {
-            try {
-              client.ws.terminate();
-            } catch {
-              // ignore
-            }
-            room.delete(deviceId);
-            roomChanged = true;
-            continue;
-          }
-          client.isWsAlive = false;
+    for (const [deviceId, client] of clientsById) {
+      if (client.ws && client.ws.readyState === WebSocket.OPEN) {
+        if (client.isWsAlive === false) {
           try {
-            client.ws.ping();
+            client.ws.terminate();
           } catch {
-            room.delete(deviceId);
-            roomChanged = true;
+            // ignore
           }
+          staleIds.push(deviceId);
           continue;
         }
-
-        // HTTP/SSE client: remove if no heartbeat/keepalive within CLIENT_STALE_MS
-        if (now - client.lastSeen > CLIENT_STALE_MS) {
-          if (client.sseRes && !client.sseRes.writableEnded) {
-            try {
-              client.sseRes.end();
-            } catch {
-              // ignore
-            }
-          }
-          room.delete(deviceId);
-          roomChanged = true;
+        client.isWsAlive = false;
+        try {
+          client.ws.ping();
+        } catch {
+          staleIds.push(deviceId);
         }
+        continue;
       }
 
-      if (room.size === 0) {
-        rooms.delete(roomId);
-      } else if (roomChanged) {
-        broadcastPresence(roomId);
+      if (now - client.lastSeen > CLIENT_STALE_MS) {
+        staleIds.push(deviceId);
       }
     }
-  }, 10_000);
+
+    for (const id of staleIds) {
+      removeClientById(id);
+    }
+  }, 15_000);
 
   server.on('close', () => {
     clearInterval(maintenanceInterval);
